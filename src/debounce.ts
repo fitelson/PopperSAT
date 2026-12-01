@@ -8,7 +8,7 @@ type DebounceFuncs<Args extends unknown[]> =
 
 export const debounce = <Args extends unknown[]>(ms: number, funcs: DebounceFuncs<Args>): ((...args: Args) => void) => {
   assert(Number.isInteger(ms), `Trying to call debounce with a non-integer ms!\nms: ${ms}`)
-  let timeout: NodeJS.Timeout | undefined = undefined
+  let timeout: ReturnType<typeof setTimeout> | undefined = undefined
   const set = (...args: Args) => {
     timeout = setTimeout(() => {
       // This is the trailing edge.
