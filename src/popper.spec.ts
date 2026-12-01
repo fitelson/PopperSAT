@@ -8,8 +8,8 @@
  */
 import { describe, expect, test, beforeAll } from 'vitest'
 import { constraint_builder, real_expr_builder, sentence_builder, TruthTable, variables_in_constraints } from './pr_sat'
-import { init_z3, WrappedSolver } from './z3_integration'
-import { solveLPS, lpsModelToPopperModel } from './lps_solver'
+import { EXACT_ZERO, init_z3, WrappedSolver } from './z3_integration'
+import { solveLPS, lpsModelToPopperModel, generateStratifiedSMTLIB } from './lps_solver'
 import { assert_parse_constraint } from './parser'
 import {
   createStubPopperModel,
@@ -17,6 +17,9 @@ import {
   evaluateRealExpr,
   evaluateConstraint,
   evaluateWithPopperModelExact,
+  hasUndefinedTerm,
+  isDivisionByZero,
+  PopperModel,
   entails,
   mutuallyExclusive,
   conjoin
@@ -330,6 +333,26 @@ describe('LPS Solver', () => {
     })
   })
 
+  test('a chain of biconditionals does not double in size per link', () => {
+    // Each side of a biconditional is translated once, guards included.
+    const atom = eq(divide(lit(1), vbl('x')), lit(2))
+    const chain = (n: number): Constraint => n === 1 ? atom : ciff(atom, chain(n - 1))
+    const size = (n: number): number => {
+      const constraints = [chain(n)]
+      return generateStratifiedSMTLIB(new TruthTable(variables_in_constraints(constraints)), constraints, 2).length
+    }
+    expect(size(30)).toBeLessThan(4 * size(10))
+  })
+
+  test('rejects nested powers that would expand without bound', async () => {
+    const tower = power(power(vbl('x'), lit(1024)), lit(1024))
+    const constraints = [eq(tower, lit(1))]
+    const tt = new TruthTable(variables_in_constraints(constraints))
+    const result = await solveLPS(solver, tt, constraints)
+    expect(result.status).toBe('error')
+    if (result.status === 'error') expect(result.message).toContain('Nested exponents multiply')
+  })
+
   test('rejects exponent magnitudes that could exhaust the browser', async () => {
     const constraints = [eq(power(lit(2), lit(1025)), lit(1))]
     const tt = new TruthTable(variables_in_constraints(constraints))
@@ -425,6 +448,61 @@ describe('evaluateWithPopperModel', () => {
     expect(evaluateWithPopperModelExact(tt, createStubPopperModel(tt), {
       tag: 'constraint', constraint
     })).toBe(true)
+  })
+
+  // A model with no sentence letters in which x = 0.
+  const zero_x = (input: string) => {
+    const constraint = assert_parse_constraint(input)
+    const tt = new TruthTable({ real: ['x'], sentence: [] })
+    const model: PopperModel = { ...createStubPopperModel(tt), realVarValues: new Map([['x', EXACT_ZERO]]) }
+    return { tt, model, constraint, expr: { tag: 'constraint' as const, constraint } }
+  }
+
+  test('a comparison with an undefined term is false, in whatever order it is evaluated', () => {
+    const cases: [string, boolean, boolean][] = [
+      // [input, truth value, has an undefined term]
+      ['1/x = 2', false, true],
+      ['1/x != 2', false, true],
+      ['~(1/x = 2)', true, true],
+      ['x^-1 < 5', false, true],
+      ['(1 = 1) \\/ (1/x = 2)', true, true],
+      ['(1/x = 2) \\/ (1 = 1)', true, true],
+      ['(1/x = 2) & (1 = 1)', false, true],
+      ['(1/x = 2) -> (1 = 2)', true, true],
+      ['(1/x = 2) <-> (1 = 2)', true, true],
+      ['x + 1 = 1', true, false],
+      ['1/(x + 1) = 1', true, false],
+    ]
+    for (const [input, value, undefined_term] of cases) {
+      const { tt, model, constraint, expr } = zero_x(input)
+      expect([input, evaluateWithPopperModelExact(tt, model, expr)]).toEqual([input, value])
+      expect([input, hasUndefinedTerm(tt, model, expr)]).toEqual([input, undefined_term])
+      // The float evaluator follows the same rule.
+      expect([input, evaluateConstraint(tt, model, constraint)]).toEqual([input, value])
+    }
+  })
+
+  test('a real expression with an undefined term has no value', () => {
+    const { tt, model } = zero_x('x = 0')
+    for (const input of ['1/x', 'x^-2', '3 + 2/(x*5)']) {
+      const real_expr = assert_parse_constraint(`${input} = 0`)
+      if (real_expr.tag !== 'equal') throw new Error('Expected an equation')
+      let error: unknown
+      try {
+        evaluateWithPopperModelExact(tt, model, { tag: 'real_expr', real_expr: real_expr.left })
+      } catch (e) {
+        error = e
+      }
+      expect([input, isDivisionByZero(error)]).toEqual([input, true])
+      expect(hasUndefinedTerm(tt, model, { tag: 'real_expr', real_expr: real_expr.left })).toBe(true)
+    }
+  })
+
+  test('the evaluator caps nested powers as the solver does', () => {
+    const { tt, model, expr } = zero_x('((x + 1)^1024)^1024 = 1')
+    expect(() => evaluateWithPopperModelExact(tt, model, expr)).toThrow('Nested exponents multiply')
+    const small = zero_x('((x + 1)^16)^16 = 1')
+    expect(evaluateWithPopperModelExact(small.tt, small.model, small.expr)).toBe(true)
   })
   test('evaluates simple probability', async () => {
     const constraints: Constraint[] = [

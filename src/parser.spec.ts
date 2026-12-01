@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import { sentence_builder, real_expr_builder, constraint_builder, sentence_to_random_string, real_expr_to_string, constraint_to_random_string } from './pr_sat'
-import { assert_parse_constraint, assert_parse_real_expr, assert_parse_sentence, parse_real_expr } from './parser'
+import { assert_parse_constraint, assert_parse_real_expr, assert_parse_sentence, parse_constraint, parse_constraint_or_real_expr, parse_real_expr } from './parser'
 import { Random } from './random'
 import { PrSat, PrSatFuncs } from './types'
 import { FuzzerOptions } from './tag_map'
@@ -17,7 +17,8 @@ const [A, B, C] = [letter('A'), letter('B'), letter('C')]
 const [D, E, F] = [letter('D'), letter('E'), letter('F')]
 
 const shared_random = new Random()
-const fuzz_options: FuzzerOptions<any, any> = { target_depth: 6, exclude: { RealExpr: ['state_variable_sum'] } }
+// Powers are excluded: the fuzzer generates arbitrary exponents, and only integer literal exponents parse.
+const fuzz_options: FuzzerOptions<any, any> = { target_depth: 6, exclude: { RealExpr: ['state_variable_sum', 'power'] } }
 const fuzzers = PrSatFuncs.first_order().fuzzers(shared_random)
 
 describe('parse', () => {
@@ -75,7 +76,6 @@ describe('parse', () => {
     test_left_assoc('*', multiply)
     test_left_assoc('/', divide)
     test_parse('40^30', power(lit(40), lit(30)))
-    test_parse('40^(30 + 10)', power(lit(40), plus(lit(30), lit(10))))
     test_parse('40       ^               30', power(lit(40), lit(30)))
     test_parse('-40 ^ 30', neg(power(lit(40), lit(30))))
     test_parse('1 * 2 / 3 * 4', multiply(divide(multiply(lit(1), lit(2)), lit(3)), lit(4)))
@@ -87,8 +87,8 @@ describe('parse', () => {
         tag: 'literal', value: 9007199254740992, source: '9007199254740993'
       })
     })
-    test_parse('68479.42137390701 / -GSF', divide(lit(68479.42137390701), neg(vbl('GSF'))))
-    test_parse('(OSB - -62076.49847564241) * 18062.68360562343', multiply(minus(vbl('OSB'), neg(lit(62076.49847564241))), lit(18062.68360562343)))
+    test_parse('68479.42137390701 / -gsf', divide(lit(68479.42137390701), neg(vbl('gsf'))))
+    test_parse('(osb - -62076.49847564241) * 18062.68360562343', multiply(minus(vbl('osb'), neg(lit(62076.49847564241))), lit(18062.68360562343)))
     test_parse('-21.592482924461365^2', neg(power(lit(21.592482924461365), lit(2))))
     // Popper probability requires conditional form Pr(A | B)
     test_parse('Pr(A | ⊤)', cpr(A, val(true)))
@@ -116,6 +116,42 @@ describe('parse', () => {
       const result = parse_real_expr('P(A)')
       expect(result[0]).toBe(false)
       expect(result[1]).toContain('conditioning event')
+    })
+    test_parse('x^(-2)', power(vbl('x'), neg(lit(2))))
+    test_parse('x^-2', power(vbl('x'), neg(lit(2))))
+    test_parse('t + f', plus(vbl('t'), vbl('f')))
+    test.each(['40^(30 + 10)', 'x^2^3', 'x^(1/2)', '2^x', 'x^--2', 'x^2.5'])('rejects the non-literal exponent in %s', (input) => {
+      expect(parse_real_expr(input)[0]).toBe(false)
+    })
+    test.each(['B', 'Pr(A | true) + B', 'Xy', 'xY'])('rejects the upper-case variable in %s', (input) => {
+      expect(parse_real_expr(input)[0]).toBe(false)
+    })
+  })
+  describe('robustness', () => {
+    test('an upper-case letter outside Pr(...) is a syntax error, not a variable', () => {
+      expect(parse_constraint('Pr(A | true) > B')[0]).toBe(false)
+      expect(parse_constraint('A = 1/2')[0]).toBe(false)
+      expect(parse_constraint('Pr(A | true) > x')[0]).toBe(true)
+    })
+    test('the sentence constants t and f are still read inside Pr(...)', () => {
+      expect(assert_parse_constraint('Pr(A | t) > x')).toEqual(gt(cpr(A, val(true)), vbl('x')))
+      expect(assert_parse_constraint('Pr(f | A) = t')).toEqual(eq(cpr(val(false), A), vbl('t')))
+    })
+    test('a leading - negates a parenthesized constraint and is arithmetic otherwise', () => {
+      expect(assert_parse_constraint('-(Pr(A | t) = 1)')).toEqual(cnot(eq(cpr(A, val(true)), lit(1))))
+      expect(assert_parse_constraint('-Pr(A | t) = 1')).toEqual(eq(neg(cpr(A, val(true))), lit(1)))
+    })
+    test('very long or deeply nested input is a parse error, not a crash', () => {
+      const long = Array.from({ length: 20000 }, () => 'Pr(A | true) = 1').join(' & ')
+      const deep = `${'('.repeat(20000)}Pr(A | true) = 1${')'.repeat(20000)}`
+      for (const input of [long, deep]) {
+        const constraint = parse_constraint(input)
+        const either = parse_constraint_or_real_expr(input)
+        // Either it parses or it reports an error; it must not throw.
+        if (!constraint[0]) expect(typeof constraint[1]).toBe('string')
+        if (!either[0]) expect(typeof either[1]).toBe('string')
+      }
+      expect(parse_constraint(deep)).toEqual([false, 'Input is too long or too deeply nested to parse.'])
     })
   })
   describe('Constraint', () => {

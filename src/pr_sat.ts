@@ -113,6 +113,9 @@ export class LetterSet {
 export const MAX_TRUTH_TABLE_STATES = 4096
 export const MAX_TRUTH_TABLE_LETTERS = 12
 export const MAX_ABS_SOLVER_EXPONENT = 1024
+// Powers are expanded into repeated products, and nested powers multiply.
+// This bounds the number of base copies one power may expand to.
+export const MAX_POWER_EXPANSION = 65536
 
 export class TruthTable {
   private readonly letter_ids: SentenceMap['letter'][]
@@ -956,7 +959,7 @@ const translate_constraints_to_smtlib = (tt: TruthTable, index_to_eliminate: num
   smtlib_lines.push(['set-logic', 'QF_NRA'])
 
   for (const rv of new Set(tt.variables.real)) {
-    const declaration = ['declare-const', rv, 'Real']
+    const declaration = ['declare-const', real_variable_id(rv), 'Real']
     smtlib_lines.push(declaration)
   }
 
@@ -1258,6 +1261,55 @@ export const state_index_id = (state_index: number): string => {
   return `a_${state_index + 1}`
 }
 
+// User variables get a prefix in solver input so that a name such as `and`,
+// `or` or `true` cannot collide with an SMT-LIB builtin.
+export const real_variable_id = (id: string): string => {
+  return `v_${id}`
+}
+
+export const signed_integer_literal_value = (expr: RealExpr): number | undefined => {
+  if (expr.tag === 'literal' && Number.isSafeInteger(expr.value)) {
+    return expr.value
+  } else if (expr.tag === 'negative' && expr.expr.tag === 'literal' && Number.isSafeInteger(expr.expr.value)) {
+    return -expr.expr.value
+  }
+  return undefined
+}
+
+// Number of copies of leaf terms that expanding the powers in `expr` produces.
+const power_expansion_cost = (expr: RealExpr): number => {
+  if (expr.tag === 'literal' || expr.tag === 'variable' || expr.tag === 'given_probability') {
+    return 1
+  } else if (expr.tag === 'state_variable_sum') {
+    return Math.max(1, expr.indices.length)
+  } else if (expr.tag === 'negative') {
+    return power_expansion_cost(expr.expr)
+  } else if (expr.tag === 'power') {
+    const exponent = signed_integer_literal_value(expr.exponent)
+    return Math.max(1, Math.abs(exponent ?? 1)) * power_expansion_cost(expr.base)
+  } else if (expr.tag === 'divide') {
+    return power_expansion_cost(expr.numerator) + power_expansion_cost(expr.denominator)
+  } else {
+    return power_expansion_cost(expr.left) + power_expansion_cost(expr.right)
+  }
+}
+
+// Shared by the solver translations (here and in lps_solver.ts) and the model
+// evaluators.
+export const checked_integer_exponent = (base: RealExpr, exponent: RealExpr): number => {
+  const exp = signed_integer_literal_value(exponent)
+  if (exp === undefined) {
+    throw new Error('Exponentiation requires an integer literal exponent.')
+  }
+  if (Math.abs(exp) > MAX_ABS_SOLVER_EXPONENT) {
+    throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exp}.`)
+  }
+  if (Math.abs(exp) * power_expansion_cost(base) > MAX_POWER_EXPANSION) {
+    throw new Error(`Nested exponents multiply: this power expands to more than ${MAX_POWER_EXPANSION} terms.`)
+  }
+  return exp
+}
+
 export const real_expr_to_smtlib = (expr: RealExpr): S => {
   const flatten_children = (tag: 'plus' | 'multiply', constraint: RealExpr, acc: S[] = []): S[] => {
     if (constraint.tag === tag) {
@@ -1269,12 +1321,6 @@ export const real_expr_to_smtlib = (expr: RealExpr): S => {
     }
   }
 
-  const integer_literal = (e: RealExpr): number | undefined => {
-    if (e.tag === 'literal' && Number.isSafeInteger(e.value)) return e.value
-    if (e.tag === 'negative' && e.expr.tag === 'literal' && Number.isSafeInteger(e.expr.value)) return -e.expr.value
-    return undefined
-  }
-
   const pow_smtlib = (base: S, exponent: number): S => {
     if (exponent === 0) return '1'
     if (exponent === 1) return base
@@ -1284,20 +1330,14 @@ export const real_expr_to_smtlib = (expr: RealExpr): S => {
   if (expr.tag === 'literal') {
     return literal_to_string(expr)
   } else if (expr.tag === 'variable') {
-    return expr.id
+    return real_variable_id(expr.id)
   } else if (expr.tag === 'negative') {
     return ['-', real_expr_to_smtlib(expr.expr)]
   } else if (expr.tag === 'given_probability') {
     // I should probably use a result type for this but I don't want to 😭.
     throw new Error('Unable to convert a given_probability to an SMTLIB S-expression!  Did you forget to call translate_*?')
   } else if (expr.tag === 'power') {
-    const exponent = integer_literal(expr.exponent)
-    if (exponent === undefined) {
-      throw new Error('Only integer literal exponents can be converted to SMTLIB')
-    }
-    if (Math.abs(exponent) > MAX_ABS_SOLVER_EXPONENT) {
-      throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exponent}.`)
-    }
+    const exponent = checked_integer_exponent(expr.base, expr.exponent)
     const base = real_expr_to_smtlib(expr.base)
     return exponent < 0 ? ['/', '1', pow_smtlib(base, -exponent)] : pow_smtlib(base, exponent)
   } else if (expr.tag === 'state_variable_sum') {

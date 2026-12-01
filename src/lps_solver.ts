@@ -13,10 +13,10 @@
  * where d = μ_k(ψ), n = μ_k(φ ∧ ψ), and p is the probability value.
  */
 
-import { literal_to_string, MAX_ABS_SOLVER_EXPONENT, TruthTable, variables_in_constraints } from "./pr_sat"
+import { checked_integer_exponent, literal_to_string, real_variable_id, TruthTable, variables_in_constraints } from "./pr_sat"
 import { PrSat } from "./types"
 import { Proposition, entails, conjoin, PopperModel } from "./popper"
-import { WrappedSolver, WrappedSolverResult, ExactNumber, EXACT_ZERO, EXACT_ONE, exactAdd, exactDiv, exactIsZero, exactToFloat, exactToString, exactFromRational, rationalFromInt } from "./z3_integration"
+import { WrappedSolver, WrappedSolverResult, ExactNumber, EXACT_ZERO, EXACT_ONE, exactAdd, exactDiv, exactIsZero, exactToFloat, exactToString, exactFromRational, rationalFromInt, ModelAssignmentOutput } from "./z3_integration"
 
 type RealExpr = PrSat['RealExpr']
 type Constraint = PrSat['Constraint']
@@ -465,8 +465,23 @@ function constraintIsKnownUnsat(tt: TruthTable, constraint: Constraint): boolean
 export type LPSSolverResult =
   | { status: 'sat', model: LPSModel }
   | { status: 'unsat' }
-  | { status: 'unknown' }
+  // `reason` is Z3's own explanation, e.g. 'timeout'. `time_limit` is set when
+  // a time limit is what stopped the search.
+  | { status: 'unknown', reason?: string, time_limit?: LPSTimeLimit }
   | { status: 'error', message: string }
+
+/**
+ * Which time limit stopped an LPS search:
+ * - 'total': the caller's timeout for the whole search was used up.
+ * - 'check': one Z3 check reached CHECK_TIME_LIMIT_MS while the caller's
+ *   timeout still had time left. `layers` is the layer bound of that check.
+ */
+export type LPSTimeLimit =
+  | { scope: 'total' }
+  | { scope: 'check', limit_ms: number, layers: number }
+
+/** The longest a single Z3 check may run when the caller sets a timeout. */
+export const CHECK_TIME_LIMIT_MS = 1000
 
 /**
  * An LPS model containing the layer assignments and probability values.
@@ -481,8 +496,14 @@ export type LPSModel = {
   /** Probability values at each layer: layerValues[k][stateIndex] = μ_k(state) as exact number */
   layerValues: Map<number, Map<number, ExactNumber>>
 
-  /** Exact assignments for declared real variables */
+  /**
+   * Assignments for declared real variables, for arithmetic: exact for
+   * rationals and quadratic irrationals, a float approximation otherwise.
+   */
   realVarValues: Map<string, ExactNumber>
+
+  /** Z3's own exact value of each declared real variable, for display. */
+  realVarAssignments: Map<string, ModelAssignmentOutput>
 
   /** Get P(φ | ψ) as exact number (rational if possible, float for irrationals) */
   conditionalProbabilityExact: (phi: Proposition, psi: Proposition) => ExactNumber
@@ -591,6 +612,7 @@ export function createStubLPSModel(tt: TruthTable): LPSModel {
     layerAssignment: new Map(),
     layerValues,
     realVarValues: new Map(),
+    realVarAssignments: new Map(),
     conditionalProbabilityExact,
     conditionalProbability: (phi: Proposition, psi: Proposition) => {
       return exactToFloat(conditionalProbabilityExact(phi, psi))
@@ -655,8 +677,10 @@ export function generateNormalizationConstraints(numLayers: number, numStates: n
   return lines
 }
 
+// User variables are declared as `v_<name>` (real_variable_id), so a name such
+// as `and`, `or` or `true` cannot collide with an SMT-LIB builtin.
 export function generateRealVarDeclarations(realVars: string[]): string[] {
-  return [...new Set(realVars)].sort().map((id) => `(declare-const ${id} Real)`)
+  return [...new Set(realVars)].sort().map((id) => `(declare-const ${real_variable_id(id)} Real)`)
 }
 
 /**
@@ -727,12 +751,6 @@ export function transformRealExprToSMTLIB(
   const extras: string[] = []
   const guards: string[] = []
 
-  const integerLiteral = (e: RealExpr): number | undefined => {
-    if (e.tag === 'literal' && Number.isSafeInteger(e.value)) return e.value
-    if (e.tag === 'negative' && e.expr.tag === 'literal' && Number.isSafeInteger(e.expr.value)) return -e.expr.value
-    return undefined
-  }
-
   const pow = (base: string, exponent: number): string => {
     if (exponent === 0) return '1'
     if (exponent === 1) return base
@@ -744,7 +762,7 @@ export function transformRealExprToSMTLIB(
     if (e.tag === 'literal') {
       return literal_to_string(e)
     } else if (e.tag === 'variable') {
-      return e.id
+      return real_variable_id(e.id)
     } else if (e.tag === 'given_probability') {
       // P(arg | given)
       const argDnf = tt.compute_dnf(e.arg)
@@ -789,13 +807,7 @@ export function transformRealExprToSMTLIB(
       guards.push(`(not (= ${denominator} 0))`)
       return `(/ ${numerator} ${denominator})`
     } else if (e.tag === 'power') {
-      const exponent = integerLiteral(e.exponent)
-      if (exponent === undefined) {
-        throw new Error('Only integer exponents are supported in constraints')
-      }
-      if (Math.abs(exponent) > MAX_ABS_SOLVER_EXPONENT) {
-        throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exponent}.`)
-      }
+      const exponent = checked_integer_exponent(e.base, e.exponent)
       const base = transform(e.base)
       if (exponent >= 0) {
         return pow(base, exponent)
@@ -888,12 +900,6 @@ export function transformRealExprToStratifiedSMTLIB(
   const extras: string[] = []
   const guards: string[] = []
 
-  const integerLiteral = (e: RealExpr): number | undefined => {
-    if (e.tag === 'literal' && Number.isSafeInteger(e.value)) return e.value
-    if (e.tag === 'negative' && e.expr.tag === 'literal' && Number.isSafeInteger(e.expr.value)) return -e.expr.value
-    return undefined
-  }
-
   const pow = (base: string, exponent: number): string => {
     if (exponent === 0) return '1'
     if (exponent === 1) return base
@@ -905,7 +911,7 @@ export function transformRealExprToStratifiedSMTLIB(
     if (e.tag === 'literal') {
       return literal_to_string(e)
     } else if (e.tag === 'variable') {
-      return e.id
+      return real_variable_id(e.id)
     } else if (e.tag === 'given_probability') {
       const argProp = new Set(tt.compute_dnf(e.arg))
       const givenProp = new Set(tt.compute_dnf(e.given))
@@ -942,13 +948,7 @@ export function transformRealExprToStratifiedSMTLIB(
       guards.push(`(not (= ${denominator} 0))`)
       return `(/ ${numerator} ${denominator})`
     } else if (e.tag === 'power') {
-      const exponent = integerLiteral(e.exponent)
-      if (exponent === undefined) {
-        throw new Error('Only integer exponents are supported in constraints')
-      }
-      if (Math.abs(exponent) > MAX_ABS_SOLVER_EXPONENT) {
-        throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exponent}.`)
-      }
+      const exponent = checked_integer_exponent(e.base, e.exponent)
       const base = transform(e.base)
       if (exponent >= 0) {
         return pow(base, exponent)
@@ -1155,7 +1155,8 @@ export function buildLPSModelFromResult(
   assignment: LayerAssignment,
   layerValues: Map<number, Map<number, ExactNumber>>,
   numLayers: number,
-  realVarValues: Map<string, ExactNumber> = new Map()
+  realVarValues: Map<string, ExactNumber> = new Map(),
+  realVarAssignments: Map<string, ModelAssignmentOutput> = new Map()
 ): LPSModel {
   // The main function that computes P(φ|ψ) as an exact number
   const conditionalProbabilityExact = (phi: Proposition, psi: Proposition): ExactNumber => {
@@ -1249,6 +1250,7 @@ export function buildLPSModelFromResult(
     layerAssignment: assignment,
     layerValues,
     realVarValues,
+    realVarAssignments,
     conditionalProbabilityExact,
     // For backward compatibility, convert to float
     conditionalProbability: (phi: Proposition, psi: Proposition) => {
@@ -1311,7 +1313,7 @@ export async function solveLPS(
       return { status: 'error', message: 'Cancelled' }
     }
     if (deadline !== undefined && Date.now() >= deadline) {
-      return { status: 'unknown' }
+      return { status: 'unknown', time_limit: { scope: 'total' } }
     }
 
     debugLog(`LPS Solver: Trying stratified ${layerBound} layer(s)`)
@@ -1326,9 +1328,14 @@ export async function solveLPS(
     debugLog(`LPS Solver: Stratified SMTLIB (first 500 chars):\n${smtlib.substring(0, 500)}...`)
 
     let result: WrappedSolverResult
+    let checkTimeoutMs: number | undefined
+    // True when the check's own limit, not the caller's timeout, is the shorter one.
+    let checkLimitApplies = false
+    const checkStarted = Date.now()
     try {
       const remainingMs = deadline === undefined ? undefined : Math.max(1, deadline - Date.now())
-      const checkTimeoutMs = remainingMs === undefined ? undefined : Math.min(remainingMs, 1000)
+      checkLimitApplies = remainingMs !== undefined && remainingMs > CHECK_TIME_LIMIT_MS
+      checkTimeoutMs = remainingMs === undefined ? undefined : Math.min(remainingMs, CHECK_TIME_LIMIT_MS)
       result = await solver.solve(smtlib, abortSignal, undefined, checkTimeoutMs)
       if (timeoutMs !== undefined) {
         await new Promise<void>(resolve => setTimeout(resolve, 0))
@@ -1368,9 +1375,15 @@ export async function solveLPS(
         }
       }
 
+      // Z3 leaves a variable out of the model when its value does not matter
+      // (for example `x` in `0*x = 0`). Any value satisfies the constraints
+      // then; 0 is the one Z3's own model completion would choose.
       const realVarValues = new Map<string, ExactNumber>()
+      const realVarAssignments = new Map<string, ModelAssignmentOutput>()
       for (const realVar of variables_in_constraints(constraints).real) {
-        realVarValues.set(realVar, result.named_assignments_exact[realVar] ?? EXACT_ZERO)
+        const smtName = real_variable_id(realVar)
+        realVarValues.set(realVar, result.named_assignments_exact[smtName] ?? EXACT_ZERO)
+        realVarAssignments.set(realVar, result.named_assignment_outputs[smtName] ?? { tag: 'literal', value: 0 })
       }
 
       const assignment = deriveLayerAssignmentFromValues(events, layerValues, layerBound)
@@ -1387,7 +1400,7 @@ export async function solveLPS(
         debugLog(`  ${key} -> layer ${layer}`)
       }
 
-      const model = buildLPSModelFromResult(tt, assignment, layerValues, layerBound, realVarValues)
+      const model = buildLPSModelFromResult(tt, assignment, layerValues, layerBound, realVarValues, realVarAssignments)
 
       debugLog(`LPS Solver: ${testedLayerBounds} stratified layer bound(s) tested`)
       return { status: 'sat', model }
@@ -1397,7 +1410,17 @@ export async function solveLPS(
       console.error(`LPS Solver: Z3 exception: ${result.message}`)
       return { status: 'error', message: result.message }
     } else if (result.status === 'unknown') {
-      return { status: 'unknown' }
+      // 'unknown' at (or within a moment of) the limit means Z3's own timeout fired.
+      const timedOut = checkTimeoutMs !== undefined &&
+        (result.reason === 'timeout' || Date.now() - checkStarted >= checkTimeoutMs - 250)
+      const timeLimit: LPSTimeLimit | undefined = !timedOut ? undefined
+        : checkLimitApplies ? { scope: 'check', limit_ms: CHECK_TIME_LIMIT_MS, layers: layerBound }
+        : { scope: 'total' }
+      return {
+        status: 'unknown',
+        ...(result.reason === undefined ? {} : { reason: result.reason }),
+        ...(timeLimit === undefined ? {} : { time_limit: timeLimit }),
+      }
     }
   }
 

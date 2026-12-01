@@ -17,6 +17,7 @@ npm run dev          # Start dev server at http://localhost:5173/
 npm run build        # Compile TypeScript + bundle with Vite → dist/
 npm run test         # Run Vitest + Chromium Playwright tests
 npm run test-single  # Run Vitest with --allowOnly (for focused tests)
+./node_modules/.bin/vitest run --no-file-parallelism   # Unit tests only (no server, no browser)
 npm run copy-files   # Copy Z3 WASM files to public/ (required before build)
 ```
 
@@ -52,7 +53,7 @@ x = 0
 
 4. If batch input is hidden, click `Show Batch Input`; after `Parse`, wait for `[data-testid="find-model"]` to become enabled before clicking `Find Model`.
 
-The expected UI result is SAT with `Popper model found`, but no `Show full conditional probability table`, no `Verify Popper's axioms`, and no `Save table as image` control.
+The expected UI result is SAT with `Popper model found`, but no `Show full conditional probability table`, no `Verify Popper's axioms`, and no `Save table as image` control. The model has a real variable, so the variables table (`x` = 0) and the evaluator are shown; a zero-atom model with no variables (`1 = 1`) shows neither.
 
 5. Hard LPS inputs can freeze the browser if the solver is allowed to make unbounded repeated Z3/WASM calls on the main thread. Regression examples:
 
@@ -74,7 +75,7 @@ Pr(A | A \/ C) != Pr(C | A \/ C)
 Pr(A & B & C | D) != Pr(C | A & B & D) * Pr(B | A & D) * Pr(A | D)
 ```
 
-The UI path should pass the configured timeout into `solveLPS`, yield between timed solver checks, and return `unknown` before repeated Z3 checks can exhaust WASM memory. The disjunctive-cycle case should decide `UNSAT` by zero-mass propagation before the timed-search guard is needed. The conditional chain-rule disequality should decide `UNSAT` by the theorem recognizer before entering LPS assignment search. These cases are covered by `src/popper.spec.ts` and `tests/simple.spec.js`.
+The UI path should pass the configured timeout into `solveLPS`, yield between timed solver checks, and return `unknown` before repeated Z3 checks can exhaust WASM memory. Each Z3 check is limited to `CHECK_TIME_LIMIT_MS` (1 second) whatever the Timeout is; an `unknown` result carries `time_limit` (`'check'` or `'total'`), and the UI message says which limit was reached. The disjunctive-cycle case should decide `UNSAT` by zero-mass propagation before the timed-search guard is needed. The conditional chain-rule disequality should decide `UNSAT` by the theorem recognizer before entering LPS assignment search. These cases are covered by `src/popper.spec.ts` and `tests/simple.spec.js`.
 
 ## Architecture
 
@@ -123,6 +124,21 @@ type PopperModel = {
 }
 type LayerAssignment = Map<string, number>  // proposition key → layer (0 = abnormal)
 ```
+
+### Solver Lifetime, Variables and Undefined Terms
+
+- **One Z3 context per Z3 instance.** `WrappedSolver.get_context` creates it once and every check shares it (the LPS solver makes one check per layer bound). z3-solver never frees a context, and a context per check aborted Z3 with an out-of-memory error after about 186 checks. The solver object is `release()`d when a check ends. A cancel reloads Z3 exactly once and stops the old instance's threads; a Z3 abort also triggers a reload.
+- **Real variables** are lower-case words (`/[a-z]+/`); an upper-case letter outside `Pr(...)` is a syntax error. In SMT-LIB they are `v_<name>` (`real_variable_id` in `pr_sat.ts`), so `and`, `or`, `true` cannot collide with builtins. `LPSModel.realVarValues` holds their values for arithmetic and `LPSModel.realVarAssignments` holds Z3's exact values for the variables table.
+- **Model values** are read by `model_to_named_values` (`z3_integration.ts`): exact for rationals and quadratic irrationals (all integer arithmetic in BigInt), a `float` from Z3's decimal expansion for algebraic numbers of degree three or more, and an error if a value cannot be read. A value must never be replaced by a default.
+- **Exponents** must be integer literals, checked when the line is parsed (`2^-3` and `2^(-3)` are both accepted). `checked_integer_exponent` caps nested powers for the solver and the evaluators.
+- **Undefined terms.** `Pr(X | Y)` is total, so only a division by zero (or a negative power of zero) is undefined. The LPS encoding guards each comparison with its own denominators: a comparison with an undefined term is false, and its negation is true. The evaluators in `popper.ts` follow the same rule, and `hasUndefinedTerm` drives the note the evaluator shows.
+- **Find Model** is enabled by one rule, `update_generate_button` in `text_to_display.ts`: Z3 ready, no search running, at least one constraint, every row parsed.
+
+### Tests
+
+- `src/wrapped_solver.spec.ts` exercises `solveLPS` with `WrappedSolver`, the solve path the app uses.
+- `src/ui.spec.ts` runs the whole app with the real Z3 in jsdom (no server, no browser), in one page session.
+- `tests/simple.spec.js` holds the Chromium tests; `tests/test_ids.ts` the test ids. The line that announces a model with sentence letters carries the `model-table` test id used by the shared family contracts.
 
 ## Technical Notes
 

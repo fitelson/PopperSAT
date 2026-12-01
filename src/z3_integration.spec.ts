@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'vitest'
-import { exactCompare, exactFromRational, exactFromSurd, ModelAssignmentOutput, parse_to_assignment, poly_s, rationalFromDecimalString, rationalFromInt, run_solve_cancel_logic, surd } from './z3_integration'
+import { exact_number_to_model_assignment_output, exactCompare, exactFromRational, exactFromSurd, exactToString, model_assignment_output_to_exact, model_assignment_output_to_string, ModelAssignmentOutput, parse_to_assignment, poly_s, rational, rationalFromDecimalString, rationalFromInt, run_solve_cancel_logic, surd } from './z3_integration'
+import { parse_s } from './pr_sat'
 import { S } from './s'
 import { sleep } from './utils'
 
@@ -118,6 +119,90 @@ describe('parse_to_assignment', () => {
   })
 })
 
+describe('exact model values', () => {
+  test('integers beyond the safe range keep their exact digits', () => {
+    expect(parse_to_assignment(['/', '12345678901234567891.0', '100000000000000000000.0'])).toEqual({
+      tag: 'rational',
+      numerator: { tag: 'literal', value: 12345678901234567000, source: '12345678901234567891' },
+      denominator: { tag: 'literal', value: 100000000000000000000, source: '100000000000000000000' },
+    })
+    expect(parse_to_assignment('3.0')).toEqual({ tag: 'literal', value: 3 })
+    expect(model_assignment_output_to_string(parse_to_assignment(['/', '1.0', '3000000000000000000000000.0']))).toEqual('1 / 3000000000000000000000000')
+  })
+  test('large root-obj coefficients keep their exact digits', () => {
+    const parsed = parse_to_assignment(['root-obj', ['+', ['*', '100000000000000000', ['^', 'x', '2']], ['-', '12345678901234567']], '2'])
+    expect(parsed).toEqual({
+      tag: 'generic-root-obj', degree: 2, index: 2,
+      coefficients: [100000000000000000, 0, -12345678901234568],
+      coefficient_sources: ['100000000000000000', '0', '-12345678901234567'],
+    })
+  })
+
+  // What Z3 prints for a model value, read exactly.
+  const exact_of = (sexpr: string): string | undefined => {
+    const exact = model_assignment_output_to_exact(parse_to_assignment(parse_s(sexpr)))
+    return exact === undefined ? undefined : exactToString(exact)
+  }
+  test('rationals of either sign are read exactly', () => {
+    expect(exact_of('3.0')).toEqual('3')
+    expect(exact_of('(- 3.0)')).toEqual('-3')
+    expect(exact_of('(/ 1.0 2.0)')).toEqual('1/2')
+    // A negative rational used to be read as 0.
+    expect(exact_of('(- (/ 1.0 2.0))')).toEqual('-1/2')
+    expect(exact_of('(/ 12345678901234567891.0 100000000000000000000.0)')).toEqual('12345678901234567891/100000000000000000000')
+    expect(exact_of('(- 12345678901234567891234567890.0)')).toEqual('-12345678901234567891234567890')
+  })
+  test('quadratic roots are read exactly', () => {
+    // The x² coefficient is implicit here; this used to be read as 0.
+    expect(exact_of('(root-obj (+ (^ x 2) (- 2)) 2)')).toEqual('√2')
+    expect(exact_of('(root-obj (+ (^ x 2) (- 2)) 1)')).toEqual('-√2')
+    expect(exact_of('(root-obj (+ (* 3 (^ x 2)) (* (- 2) x) (- 7)) 2)')).toEqual('1/3 + 1/3√22')
+    expect(exact_of('(root-obj (+ (* 3 (^ x 2)) (* (- 2) x) (- 7)) 1)')).toEqual('1/3 - 1/3√22')
+    // 8 = 2²·2, so √8 = 2√2.
+    expect(exact_of('(root-obj (+ (^ x 2) (- 8)) 2)')).toEqual('2√2')
+    // A negative leading coefficient: -x² + 2 has the same roots as x² - 2.
+    expect(exact_of('(root-obj (+ (- (^ x 2)) 2) 1)')).toEqual('-√2')
+    // A perfect-square discriminant gives a rational.
+    expect(exact_of('(root-obj (+ (* 4 (^ x 2)) (- 1)) 2)')).toEqual('1/2')
+    // Coefficients beyond the range of a double: -√(12345678901234567/10¹⁷) = -√123456789012345670/10⁹.
+    expect(exact_of('(root-obj (+ (* 100000000000000000 (^ x 2)) (- 12345678901234567)) 1)'))
+      .toEqual('-1/1000000000√123456789012345670')
+  })
+  test('a huge radicand is handled without trial division to its square root', () => {
+    const start = performance.now()
+    // 12345678901234567891 has no small square factor.
+    expect(exact_of('(root-obj (+ (^ x 2) (- 12345678901234567891)) 2)')).toEqual('√12345678901234567891')
+    // A perfect square far beyond the trial-division limit.
+    expect(exactToString(exactFromSurd(surd(rationalFromInt(0), rationalFromInt(1), 12345678901234567891n ** 2n)))).toEqual('12345678901234567891')
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+  test('roots of higher degree and non-numbers have no exact form', () => {
+    expect(exact_of('(root-obj (+ (^ x 3) (- 2)) 1)')).toBeUndefined()
+    expect(model_assignment_output_to_exact({ tag: 'unknown', s: ['foo', 'bar'] })).toBeUndefined()
+  })
+  test('exact numbers convert to the display form and back', () => {
+    const cases = [
+      exactFromRational(rationalFromInt(0)),
+      exactFromRational(rationalFromInt(-7)),
+      exactFromRational(rational(-12345678901234567891n, 100000000000000000000n)),
+      exactFromSurd(surd(rational(1n, 3n), rational(-1n, 3n), 22n)),
+      exactFromSurd(surd(rationalFromInt(0), rationalFromInt(-1), 2n)),
+    ]
+    for (const exact of cases) {
+      const output = exact_number_to_model_assignment_output(exact)
+      expect(model_assignment_output_to_exact(output)).toEqual(exact)
+    }
+    // A negative coefficient is a `negative` around its magnitude.
+    expect(exact_number_to_model_assignment_output(exactFromSurd(surd(rationalFromInt(1), rational(-1n, 2n), 2n)))).toEqual({
+      tag: 'surd',
+      a: { tag: 'literal', value: 1, source: '1' },
+      b: { tag: 'negative', inner: { tag: 'rational', numerator: { tag: 'literal', value: 1, source: '1' }, denominator: { tag: 'literal', value: 2, source: '2' } } },
+      c: 2,
+      cSource: '2',
+    })
+  })
+})
+
 describe('WrappedSolver', () => {
   describe('solve stuff', () => {
     type R = 'finished' | 'cancelled' | 'slow-cancelled'
@@ -223,7 +308,8 @@ describe('WrappedSolver', () => {
       )
       ac.abort()
       expect(await resultPromise).toEqual('slow-cancelled')
-      expect(performance.now() - start).toBeLessThan(100)
+      // The slow path fires after 20 ms; it must not wait for the 200 ms cleanup.
+      expect(performance.now() - start).toBeLessThan(190)
     })
   })
 })

@@ -1,6 +1,6 @@
 import { Arith, Bool, Context, Expr, init, Model, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
-import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, MAX_ABS_SOLVER_EXPONENT } from "./pr_sat"
+import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, MAX_ABS_SOLVER_EXPONENT, checked_integer_exponent, real_variable_id } from "./pr_sat"
 import { ConstraintOrRealExpr, PrSat } from "./types"
 import { as_array, assert, assert_exists, assert_result, fallthrough, Res, sleep } from "./utils"
 
@@ -50,14 +50,26 @@ export const init_z3 = async (): Promise<Z3HighLevel & Z3LowLevel> => {
 //   return values
 // }
 
+// `value` is a double and can be inexact. `source` holds the exact digits and
+// is present whenever `value` cannot represent the number exactly. Likewise
+// `coefficient_sources` holds exact polynomial coefficients when needed.
 export type ModelAssignmentOutput =
   | { tag: 'literal', value: number, source?: string }
   | { tag: 'negative', inner: ModelAssignmentOutput }
   | { tag: 'rational', numerator: ModelAssignmentOutput, denominator: ModelAssignmentOutput }
   | { tag: 'surd', a: ModelAssignmentOutput, b: ModelAssignmentOutput, c: number, cSource?: string }  // a + b√c
   | { tag: 'root-obj', index: number, a: ModelAssignmentOutput, b: ModelAssignmentOutput, c: ModelAssignmentOutput }
-  | { tag: 'generic-root-obj', index: number, degree: number, coefficients: number[] }
+  | { tag: 'generic-root-obj', index: number, degree: number, coefficients: number[], coefficient_sources?: string[] }
   | { tag: 'unknown', s: S }
+
+export const literal_text = (literal: { value: number, source?: string }): string =>
+  literal.source ?? literal.value.toString()
+
+// Exact integer coefficients of a root-obj polynomial, highest degree first.
+export const exact_coefficients = (output: { coefficients: number[], coefficient_sources?: string[] }): bigint[] =>
+  output.coefficient_sources !== undefined
+    ? output.coefficient_sources.map((c) => BigInt(c))
+    : output.coefficients.map((c) => BigInt(c))
 
 export const constraint_or_real_expr_to_smtlib = (tt: TruthTable, c_or_re: ConstraintOrRealExpr): S => {
   if (c_or_re.tag === 'constraint') {
@@ -75,7 +87,9 @@ export type FancyEvaluatorOutput =
   | { tag: 'undeclared-vars', variables: VariableLists }
   | { tag: 'div0' }
   | { tag: 'result', result: ModelAssignmentOutput }
-  | { tag: 'bool-result', result: boolean }
+  // `undefined_terms` is set when some term of the constraint is undefined in
+  // the model (a zero denominator), which is what decided or affected `result`.
+  | { tag: 'bool-result', result: boolean, undefined_terms?: true }
 
 // const constraint_contains_div0 = (c: Constraint): boolean => {
 //   const sub = constraint_contains_div0
@@ -230,7 +244,7 @@ export const model_assignment_output_to_string = (output: ModelAssignmentOutput)
   }
 
   if (output.tag === 'literal') {
-    return output.source ?? output.value.toString()
+    return literal_text(output)
   } else if (output.tag === 'negative') {
     return `-${wrap(output.inner)}`
   } else if (output.tag === 'rational') {
@@ -266,10 +280,11 @@ export const model_assignment_output_to_string = (output: ModelAssignmentOutput)
   } else if (output.tag === 'root-obj') {
     return `(root-obj ${output.index} (${wrap(output.a)} * x^2 + ${wrap(output.b)} * x + ${wrap(output.c)}))`
   } else if (output.tag === 'generic-root-obj') {
-    const terms_str = output.coefficients.map((c, index) => {
-      const exp = output.coefficients.length - index - 1
+    const coefficients = exact_coefficients(output)
+    const terms_str = coefficients.map((c, index) => {
+      const exp = coefficients.length - index - 1
       if (exp === 0) {
-        return c
+        return c.toString()
       } else if (exp === 1) {
         return `${c} * x`
       } else if (exp >= 2) {
@@ -309,43 +324,6 @@ const parse_float = (a: string): Res<number, string> => {
   }
 }
 
-const parse_and_evaluate = (s: S): number => {
-  const [a, b, c, d] = [spv('a'), spv('b'), spv('c'), spv('d')]
-  return match_s(s, [
-    clause<{ a: 'string' }, number>({ a: 'string' }, a, (m) => {
-      return assert_result(parse_float(m('a')))
-    }),
-    clause<{ a: 'string' }, number>({ a: 'string' }, ['-', a], (m) => {
-      return -parse_and_evaluate(m('a'))
-    }),
-    clause<{ a: 'string', b: 'string' }, number>({ a: 'string', b: 'string' }, ['/', a, b], (m) => {
-      return parse_and_evaluate(m('a')) / parse_and_evaluate(m('b'))
-    }),
-    // expect(parse_s('(root-obj (+ (* 8 (^ x 2)) (* 6 x) (- 1)) 2)'))
-    clause<{ a: 's', b: 's', c: 's', d: 'string' }, number>(
-      { a: 's', b: 's', c: 's', d: 'string' },
-      ['root-obj', ['+', ['*', a], ['*', b], c], d],
-      (m) => {
-        const af = parse_and_evaluate(m('a'))
-        const bf = parse_and_evaluate(m('b'))
-        const cf = parse_and_evaluate(m('c'))
-        const di = assert_result(parse_int(m('d')))
-
-        // (-b +- sqrt(b^2 - 4ac)) / 2a
-        const det = bf * bf - 4 * af * cf
-        if (det < 0) {
-          throw new Error('Evaluated value to complex number oops!')
-        } else if (di === 1) {
-          return (-bf - Math.sqrt(det)) / (2 * af)
-        } else if (di === 2) {
-          return (-bf + Math.sqrt(det)) / (2 * af)
-        } else {
-          throw new Error(`Unrecognized root index ${di}!`)
-        }
-      }),
-  ])
-}
-
 // const parse_s_integer = (term: S): number | undefined => {
 //   const a = spv('a')
 //   return match_s(term, [
@@ -358,46 +336,47 @@ const parse_and_evaluate = (s: S): number => {
 //   ])
 // }
 
-// [number, integer]
-const parse_poly_term = (term: S): [number, number] => {
+// [coefficient, degree, exact coefficient digits]
+const parse_poly_term = (term: S): [number, number, string] => {
   const c = spv('c')
   const exp = spv('exp')
   const pi = (s: string): number => assert_result(parse_int(s))
+  type Term = [number, number, string]
   return match_s(term, [
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, c, (m) => {
+    clause<{ c: 'string' }, Term>({ c: 'string' }, c, (m) => {
       const [is_int, as_int] = parse_int(m('c'))
       if (is_int) {
-        return [as_int, 0]
+        return [as_int, 0, m('c')]
       } else {
         // Then we just saw an 'x' and we should return 1 for both the coefficient and the degree.
-        return [1, 1]
+        return [1, 1, '1']
       }
     }),
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, ['-', c], (m) => {
+    clause<{ c: 'string' }, Term>({ c: 'string' }, ['-', c], (m) => {
       const [is_int, as_int] = parse_int(m('c'))
       if (is_int) {
-        return [-as_int, 0]
+        return [-as_int, 0, `-${m('c')}`]
       } else {
-        return [-1, 1]
+        return [-1, 1, '-1']
       }
     }),
-    clause<{ exp: 'string' }, [number, number]>({ exp: 'string' }, ['^', 'x', exp], (m) => {
-      return [1, pi(m('exp'))]
+    clause<{ exp: 'string' }, Term>({ exp: 'string' }, ['^', 'x', exp], (m) => {
+      return [1, pi(m('exp')), '1']
     }),
-    clause<{ exp: 'string' }, [number, number]>({ exp: 'string' }, ['-', ['^', 'x', exp]], (m) => {
-      return [-1, pi(m('exp'))]
+    clause<{ exp: 'string' }, Term>({ exp: 'string' }, ['-', ['^', 'x', exp]], (m) => {
+      return [-1, pi(m('exp')), '-1']
     }),
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, ['*', c, 'x'], (m) => {
-      return [pi(m('c')), 1]
+    clause<{ c: 'string' }, Term>({ c: 'string' }, ['*', c, 'x'], (m) => {
+      return [pi(m('c')), 1, m('c')]
     }),
-    clause<{ c: 'string' }, [number, number]>({ c: 'string' }, ['*', ['-', c], 'x'], (m) => {
-      return [-pi(m('c')), 1]
+    clause<{ c: 'string' }, Term>({ c: 'string' }, ['*', ['-', c], 'x'], (m) => {
+      return [-pi(m('c')), 1, `-${m('c')}`]
     }),
-    clause<{ c: 'string', exp: 'string' }, [number, number]>({ c: 'string', exp: 'string' }, ['*', c, ['^', 'x', exp]], (m) => {
-      return [pi(m('c')), assert_result(parse_int(m('exp')))]
+    clause<{ c: 'string', exp: 'string' }, Term>({ c: 'string', exp: 'string' }, ['*', c, ['^', 'x', exp]], (m) => {
+      return [pi(m('c')), assert_result(parse_int(m('exp'))), m('c')]
     }),
-    clause<{ c: 'string', exp: 'string' }, [number, number]>({ c: 'string', exp: 'string' }, ['*', ['-', c], ['^', 'x', exp]], (m) => {
-      return [-pi(m('c')), assert_result(parse_int(m('exp')))]
+    clause<{ c: 'string', exp: 'string' }, Term>({ c: 'string', exp: 'string' }, ['*', ['-', c], ['^', 'x', exp]], (m) => {
+      return [-pi(m('c')), assert_result(parse_int(m('exp'))), `-${m('c')}`]
     }),
   ])
 }
@@ -409,7 +388,13 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
     clause<{ a: 'string' }, ModelAssignmentOutput>({ a: 'string' }, a, (m) => {
       const ma = m('a')
       const as_float = assert_result(parse_float(ma))
-      return { tag: 'literal', value: as_float }
+      // Z3 prints an integer-valued real as e.g. `12.0`. Keep its exact digits
+      // whenever a double cannot hold them.
+      const integer_digits = /^([0-9]+)(?:\.0+)?$/.exec(ma)?.[1]
+      if (integer_digits !== undefined) {
+        return Number.isSafeInteger(as_float) ? { tag: 'literal', value: as_float } : { tag: 'literal', value: as_float, source: integer_digits.replace(/^0+(?=[0-9])/, '') }
+      }
+      return as_float.toString() === ma ? { tag: 'literal', value: as_float } : { tag: 'literal', value: as_float, source: ma }
     }),
     clause<{ a: 's' }, ModelAssignmentOutput>({ a: 's' }, ['-', a], (m) => {
       const inner = parse_to_assignment(m('a'))
@@ -449,12 +434,13 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
           assert(sum_s[0] === '+', `first element of sum isn\'t '+', but is instead '${sum_s[0]}'!`)
 
           const coefficients: number[] = []
+          const sources: string[] = []
           const n_terms = sum_s.length - 1  // -1 to exclude leading '+'.
           let largest_exp = 0
           let previous_exp: number | undefined = undefined
           for (let term_index = 0; term_index < n_terms; term_index++) {
             const term = assert_exists(sum_s[1 + term_index], `term missing at index ${1 + term_index!}`)
-            const [c, exp] = parse_poly_term(term)
+            const [c, exp, source] = parse_poly_term(term)
             if (previous_exp !== undefined && previous_exp <= exp) {
               throw new Error('Expected exponents to monotonically decrease in polynomial!')
             }
@@ -463,22 +449,32 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
             if (previous_exp !== undefined) {
               for (let exp_gap = previous_exp - 1; exp_gap > exp; exp_gap--) {
                 coefficients.push(0)
+                sources.push('0')
               }
             }
             coefficients.push(c)
+            sources.push(source)
 
             largest_exp = Math.max(largest_exp, exp)
             previous_exp = exp
           }
           if (previous_exp !== undefined) {
-            for (let expGap = previous_exp - 1; expGap >= 0; expGap--) coefficients.push(0)
+            for (let expGap = previous_exp - 1; expGap >= 0; expGap--) {
+              coefficients.push(0)
+              sources.push('0')
+            }
           }
           
           const index_s = assert_exists(t[2], 'missing index!')
           const index = typeof index_s === 'string' ? assert_result(parse_int(index_s))
             : typeof index_s === 'number' ? index_s
             : -1
-          return { tag: 'generic-root-obj', degree: largest_exp, coefficients, index }
+          // Doubles cannot hold large coefficients exactly; keep Z3's digits.
+          const needs_exact = coefficients.some((coefficient) => !Number.isSafeInteger(coefficient))
+          const have_exact = sources.every((source) => /^-?[0-9]+$/.test(source))
+          return needs_exact && have_exact
+            ? { tag: 'generic-root-obj', degree: largest_exp, coefficients, index, coefficient_sources: sources }
+            : { tag: 'generic-root-obj', degree: largest_exp, coefficients, index }
         } else {
           return { tag: 'unknown', s: s('s') }
         }
@@ -489,7 +485,7 @@ export const parse_to_assignment = (s: S): ModelAssignmentOutput => {
 export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S => {
   const sub = (output: ModelAssignmentOutput): S => model_assignment_output_to_s(output)
   if (output.tag === 'literal') {
-    return output.source ?? output.value.toString()
+    return literal_text(output)
   } else if (output.tag === 'negative') {
     return ['-', sub(output.inner)]
   } else if (output.tag === 'rational') {
@@ -522,8 +518,9 @@ export const model_assignment_output_to_s = (output: ModelAssignmentOutput): S =
 }
 
 const expr_to_assignment = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>, expr: Expr<CtxKey>): Promise<ModelAssignmentOutput> => {
-  const value_expr = await ctx.simplify(model.eval(expr))
-  // const value_expr = await ctx.simplify(ctx.Real.val(-2138))
+  // Model completion gives a value to variables Z3 left unassigned (for
+  // example `x` in `0*x = 0`), which would otherwise stay symbolic.
+  const value_expr = await ctx.simplify(model.eval(expr, true))
   const parsed_s = parse_s(value_expr.sexpr())
   const value = parse_to_assignment(parsed_s)
   return value
@@ -691,36 +688,62 @@ export function rationalToString(r: Rational): string {
 
 // --- QuadraticSurd utilities ---
 
+/** Floor of the square root of a non-negative integer. */
+function integerSqrt(n: bigint): bigint {
+  if (n < 2n) return n
+  // Newton's iteration from above; exact for integers of any size.
+  let x = 1n << BigInt(Math.ceil(n.toString(2).length / 2))
+  for (;;) {
+    const y = (x + n / x) >> 1n
+    if (y >= x) return x
+    x = y
+  }
+}
+
+// Trial division stops here so a huge radicand cannot freeze the page.
+const SQUARE_FACTOR_TRIAL_LIMIT = 100_000n
+
+// Every surd operation re-extracts the square factor of its radicand, so the
+// same radicands recur many times while a table of values is computed.
+const squareFactorCache = new Map<bigint, [bigint, bigint]>()
+const SQUARE_FACTOR_CACHE_LIMIT = 1024
+
 /**
- * Extract the largest perfect square factor from n.
- * Returns [k, m] where n = k² * m and m is square-free.
+ * Extract a perfect square factor from n.
+ * Returns [k, m] with n = k² * m exactly. m is square-free unless its only
+ * remaining square factors are larger than the trial limit; a remaining m that
+ * is itself a perfect square is always reduced to 1.
  */
 function extractSquareFactor(n: bigint): [bigint, bigint] {
   if (n <= 1n) return [1n, n]
 
+  const cached = squareFactorCache.get(n)
+  if (cached !== undefined) return cached
+
   let k = 1n
   let m = n
 
-  // Check small primes
-  const primes = [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n]
-  for (const p of primes) {
-    while (m % (p * p) === 0n) {
-      k *= p
-      m /= (p * p)
-    }
+  while (m % 4n === 0n) {
+    k *= 2n
+    m /= 4n
   }
-
-  // For larger factors, just do trial division up to sqrt(m)
-  let i = 37n
-  while (i * i <= m) {
-    while (m % (i * i) === 0n) {
+  for (let i = 3n; i * i <= m && i <= SQUARE_FACTOR_TRIAL_LIMIT; i += 2n) {
+    const square = i * i
+    while (m % square === 0n) {
       k *= i
-      m /= (i * i)
+      m /= square
     }
-    i += 2n
+  }
+  const root = integerSqrt(m)
+  if (root * root === m) {
+    k *= root
+    m = 1n
   }
 
-  return [k, m]
+  if (squareFactorCache.size >= SQUARE_FACTOR_CACHE_LIMIT) squareFactorCache.clear()
+  const result: [bigint, bigint] = [k, m]
+  squareFactorCache.set(n, result)
+  return result
 }
 
 /**
@@ -1033,6 +1056,9 @@ export function exactNeg(a: ExactNumber): ExactNumber {
   return { tag: 'float', value: -a.value }
 }
 
+/** Message of the error thrown when a term is undefined because a denominator is zero. */
+export const DIVISION_BY_ZERO_MESSAGE = 'Division by zero'
+
 /** Integer power, matching the solver language and preserving exact arithmetic. */
 export function exactPow(base: ExactNumber, exp: ExactNumber): ExactNumber {
   if (exp.tag !== 'rational' || exp.value.denom !== 1n ||
@@ -1042,7 +1068,7 @@ export function exactPow(base: ExactNumber, exp: ExactNumber): ExactNumber {
   }
 
   let exponent = Number(exp.value.numer)
-  if (exponent < 0 && exactIsZero(base)) throw new Error('Division by zero')
+  if (exponent < 0 && exactIsZero(base)) throw new Error(DIVISION_BY_ZERO_MESSAGE)
   const negative = exponent < 0
   exponent = Math.abs(exponent)
   let result = EXACT_ONE
@@ -1071,239 +1097,171 @@ export function exactToString(e: ExactNumber): string {
 }
 
 /**
- * Try to parse a Z3 root-obj expression as an exact surd.
- * Z3's root-obj format for quadratics: (root-obj (+ (* a (^ x 2)) (* b x) c) index)
- * Represents roots of ax² + bx + c = 0.
- * Index 1 = (-b - √Δ)/(2a), Index 2 = (-b + √Δ)/(2a) where Δ = b² - 4ac.
- * Returns undefined if not a parseable quadratic root-obj.
+ * The real root that Z3's `(root-obj p i)` denotes: the i-th real root of the
+ * integer polynomial p, counted from the smallest. Exact for degrees one and
+ * two; undefined for higher degrees. `coefficients` has the highest degree
+ * first.
  */
-function parseRootObjAsSurd(sexpr: string): ExactNumber | undefined {
-  // Parse the S-expression
-  let parsed: S
-  try {
-    parsed = parse_s(sexpr)
-  } catch {
+function polynomialRootToExact(coefficients: bigint[], index: number): ExactNumber | undefined {
+  const first_nonzero = coefficients.findIndex((c) => c !== 0n)
+  const cs = first_nonzero === -1 ? [] : coefficients.slice(first_nonzero)
+
+  if (cs.length === 2) {
+    return index === 1 ? exactFromRational(rational(-cs[1], cs[0])) : undefined
+  }
+  if (cs.length !== 3 || (index !== 1 && index !== 2)) {
     return undefined
   }
 
-  if (!Array.isArray(parsed) || parsed[0] !== 'root-obj') {
+  let [a, b, c] = cs
+  if (a < 0n) {
+    // Same roots, and now root 1 is (-b - √Δ)/(2a), the smaller one.
+    [a, b, c] = [-a, -b, -c]
+  }
+  const discriminant = b * b - 4n * a * c
+  if (discriminant < 0n || (discriminant === 0n && index !== 1)) {
     return undefined
   }
-
-  // Extract the polynomial and index
-  const poly = parsed[1]
-  const indexS = parsed[2]
-  if (!Array.isArray(poly) || poly[0] !== '+') {
-    return undefined
-  }
-
-  const index = typeof indexS === 'string' ? parseInt(indexS) : typeof indexS === 'number' ? indexS : NaN
-  if (isNaN(index) || (index !== 1 && index !== 2)) {
-    return undefined // Only handle roots 1 and 2 (quadratic)
-  }
-
-  // Try to extract coefficients a, b, c from ax² + bx + c
-  // The format is (+ (* a (^ x 2)) (* b x) c) or variations
-  let a = 0, b = 0, c = 0
-
-  for (let i = 1; i < poly.length; i++) {
-    const term = poly[i]
-    if (typeof term === 'string' || typeof term === 'number') {
-      // Constant term
-      c += parseCoefficient(term)
-    } else if (Array.isArray(term)) {
-      if (term[0] === '-' && term.length === 2) {
-        // Negation like (- 1)
-        c -= parseCoefficient(term[1])
-      } else if (term[0] === '*') {
-        // Coefficient times x or x²
-        const hasX2 = JSON.stringify(term).includes('"^","x","2"') || JSON.stringify(term).includes('^","x",2')
-        const hasX = JSON.stringify(term).includes('"x"') || JSON.stringify(term).includes("'x'")
-
-        if (hasX2) {
-          a += parseCoefficient(term[1])
-        } else if (hasX) {
-          b += parseCoefficient(term[1])
-        }
-      }
-    }
-  }
-
-  // Need non-zero a for quadratic
-  if (a === 0) return undefined
-
-  // Compute discriminant Δ = b² - 4ac
-  const discriminant = b * b - 4 * a * c
-
-  // Discriminant must be non-negative for real roots
-  if (discriminant < 0) return undefined
-
-  // If discriminant is 0, root is rational: -b/(2a)
-  if (discriminant === 0) {
-    return exactFromRational(rational(BigInt(-b), BigInt(2 * a)))
-  }
-
-  // Root is (-b ± √Δ)/(2a)
-  // As a surd: -b/(2a) + (±1/(2a))√Δ
-  const negB = BigInt(-b)
-  const twoA = BigInt(2 * a)
-
-  // Simplify the surd √Δ to extract perfect square factors
-  const [sqFactor, sqFreeDisc] = extractSquareFactor(BigInt(discriminant))
-
-  // The coefficient of √(sqFreeDisc) is ±sqFactor/(2a)
-  const sign = index === 2 ? 1n : -1n
-  const surdCoef = rational(sign * sqFactor, twoA)
-  const rationalPart = rational(negB, twoA)
-
-  return exactFromSurd(surd(rationalPart, surdCoef, sqFreeDisc))
-}
-
-/** Helper to parse a coefficient from an S-expression term */
-function parseCoefficient(term: S): number {
-  if (typeof term === 'number') return term
-  if (typeof term === 'string') {
-    const n = parseFloat(term)
-    return isNaN(n) ? 0 : n
-  }
-  if (Array.isArray(term)) {
-    if (term[0] === '-' && term.length === 2) {
-      return -parseCoefficient(term[1])
-    }
-    if (term[0] === '/') {
-      return parseCoefficient(term[1]) / parseCoefficient(term[2])
-    }
-  }
-  return 0
+  // (-b ± √Δ)/(2a) = -b/(2a) ± (1/(2a))√Δ. `surd` moves the square factors of
+  // Δ into the coefficient and collapses to a rational when Δ is a square.
+  const sign = index === 1 ? -1n : 1n
+  return exactFromSurd(surd(rational(-b, 2n * a), rational(sign, 2n * a), discriminant))
 }
 
 /**
- * Extract all variable values from a Z3 model as ExactNumbers.
- * Returns rationals when Z3 gives exact rational values, surds for algebraic, floats otherwise.
- * This handles any variable format (a_1, a_1_1, _p0, etc.)
+ * The exact value of a model value in Z3's display form, when it is a rational
+ * or a quadratic irrational. Returns undefined for anything else: an algebraic
+ * number of degree three or more, or an expression that is not a number.
+ * All arithmetic is done on integers of unbounded size, never on doubles.
  */
-export const model_to_named_assignments_exact = async <CtxKey extends string>(
+export function model_assignment_output_to_exact(output: ModelAssignmentOutput): ExactNumber | undefined {
+  const sub = model_assignment_output_to_exact
+  const exact_only = (e: ExactNumber): ExactNumber | undefined => e.tag === 'float' ? undefined : e
+  const integer = (o: ModelAssignmentOutput): bigint | undefined => {
+    const e = sub(o)
+    return e !== undefined && e.tag === 'rational' && e.value.denom === 1n ? e.value.numer : undefined
+  }
+
+  if (output.tag === 'literal') {
+    const r = rationalFromDecimalString(literal_text(output))
+    return r === undefined ? undefined : exactFromRational(r)
+  } else if (output.tag === 'negative') {
+    const inner = sub(output.inner)
+    return inner === undefined ? undefined : exact_only(exactNeg(inner))
+  } else if (output.tag === 'rational') {
+    const numerator = sub(output.numerator)
+    const denominator = sub(output.denominator)
+    if (numerator === undefined || denominator === undefined || exactIsZero(denominator)) {
+      return undefined
+    }
+    return exact_only(exactDiv(numerator, denominator))
+  } else if (output.tag === 'surd') {
+    const a = sub(output.a)
+    const b = sub(output.b)
+    if (a === undefined || b === undefined || a.tag !== 'rational' || b.tag !== 'rational') {
+      return undefined
+    }
+    if (output.cSource === undefined && !Number.isSafeInteger(output.c)) {
+      return undefined
+    }
+    const c = BigInt(output.cSource ?? output.c)
+    return c < 0n ? undefined : exactFromSurd(surd(a.value, b.value, c))
+  } else if (output.tag === 'root-obj') {
+    const [a, b, c] = [integer(output.a), integer(output.b), integer(output.c)]
+    if (a === undefined || b === undefined || c === undefined) {
+      return undefined
+    }
+    return polynomialRootToExact([a, b, c], output.index)
+  } else if (output.tag === 'generic-root-obj') {
+    return polynomialRootToExact(exact_coefficients(output), output.index)
+  } else if (output.tag === 'unknown') {
+    return undefined
+  } else {
+    return fallthrough('model_assignment_output_to_exact', output)
+  }
+}
+
+/**
+ * An ExactNumber in the form the model display uses. Rationals and surds keep
+ * every digit (`source`, `cSource`); a negative number is a `negative` around
+ * its magnitude, so a display can write `a - |b|√c`.
+ */
+export function exact_number_to_model_assignment_output(e: ExactNumber): ModelAssignmentOutput {
+  const natural = (n: bigint): ModelAssignmentOutput => ({ tag: 'literal', value: Number(n), source: n.toString() })
+  const signed = (negative: boolean, magnitude: ModelAssignmentOutput): ModelAssignmentOutput =>
+    negative ? { tag: 'negative', inner: magnitude } : magnitude
+  const from_rational = (r: Rational): ModelAssignmentOutput => {
+    const numer = r.numer < 0n ? -r.numer : r.numer
+    return signed(r.numer < 0n, r.denom === 1n
+      ? natural(numer)
+      : { tag: 'rational', numerator: natural(numer), denominator: natural(r.denom) })
+  }
+
+  if (e.tag === 'rational') {
+    return from_rational(e.value)
+  } else if (e.tag === 'surd') {
+    const { a, b, c } = e.value
+    return { tag: 'surd', a: from_rational(a), b: from_rational(b), c: Number(c), cSource: c.toString() }
+  } else {
+    return { tag: 'literal', value: e.value }
+  }
+}
+
+export type NamedModelValues = {
+  // Z3's own value of each constant in display form. Always exact.
+  outputs: Record<string, ModelAssignmentOutput>
+  // The same values for arithmetic: exact for rationals and quadratic
+  // irrationals, a `float` approximation for other algebraic numbers.
+  exact: Record<string, ExactNumber>
+}
+
+/**
+ * Read the value of every constant in a Z3 model, keyed by its SMT-LIB name
+ * (a_1_1, _p0, v_x, ...). `approximate` supplies a decimal approximation for a
+ * value that has no exact representation as an ExactNumber.
+ *
+ * A value that can be neither read exactly nor approximated is an error. It
+ * must never be replaced by a made-up number: that number would be shown as
+ * part of the model.
+ */
+export const model_to_named_values = async <CtxKey extends string>(
   ctx: Context<CtxKey>,
-  model: Model<CtxKey>
-): Promise<Record<string, ExactNumber>> => {
-  const assignments: Record<string, ExactNumber> = {}
+  model: Model<CtxKey>,
+  approximate?: (value: Expr<CtxKey>) => number | undefined,
+): Promise<NamedModelValues> => {
+  const outputs: Record<string, ModelAssignmentOutput> = {}
+  const exact: Record<string, ExactNumber> = {}
 
   for (const decl of model.decls()) {
     if (decl.arity() !== 0) {
       continue
     }
     const name = decl.name().toString()
-    const expr = await ctx.simplify(model.eval(decl.call()))
-    const sexpr = expr.sexpr()
+    const value = await ctx.simplify(model.eval(decl.call(), true))
+    const sexpr = value.sexpr()
 
-    // Try to parse rational like (/ 24 31) or (/ 1.0 4.0)
-    // Z3 sometimes returns decimals like 1.0 instead of 1
-    const ratMatch = sexpr.match(/^\(\/ (-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)$/)
-    if (ratMatch) {
-      // Parse as floats first, then convert to bigint (handles 1.0 -> 1)
-      const numer = BigInt(Math.round(parseFloat(ratMatch[1])))
-      const denom = BigInt(Math.round(parseFloat(ratMatch[2])))
-      assignments[name] = exactFromRational(rational(numer, denom))
+    let output: ModelAssignmentOutput
+    try {
+      output = parse_to_assignment(parse_s(sexpr))
+    } catch {
+      output = { tag: 'unknown', s: sexpr }
+    }
+    outputs[name] = output
+
+    const exact_value = model_assignment_output_to_exact(output)
+    if (exact_value !== undefined) {
+      exact[name] = exact_value
       continue
     }
 
-    // Try to parse as integer
-    const intMatch = sexpr.match(/^(-?\d+)$/)
-    if (intMatch) {
-      assignments[name] = exactFromRational(rationalFromInt(BigInt(intMatch[1])))
-      continue
+    const approximation = approximate?.(value)
+    if (approximation === undefined || !Number.isFinite(approximation)) {
+      throw new Error(`Unable to read the value of '${name}' from the model: ${sexpr}`)
     }
-
-    // Try to parse as simple decimal like 0.0 or 1.0 (Z3's integer representation)
-    const simpleFloatMatch = sexpr.match(/^(-?\d+\.\d+)$/)
-    if (simpleFloatMatch) {
-      const floatVal = parseFloat(simpleFloatMatch[1])
-      // Check if it's actually an integer (like 1.0)
-      if (Number.isInteger(floatVal)) {
-        assignments[name] = exactFromRational(rationalFromInt(BigInt(floatVal)))
-        continue
-      }
-      // Convert to rational
-      const str = floatVal.toString()
-      const decimalIndex = str.indexOf('.')
-      if (decimalIndex !== -1) {
-        const decimals = str.length - decimalIndex - 1
-        const denom = BigInt(10 ** decimals)
-        const numer = BigInt(Math.round(floatVal * Number(denom)))
-        assignments[name] = exactFromRational(rational(numer, denom))
-        continue
-      }
-    }
-
-    // Try to parse root-obj as exact surd
-    const surdResult = parseRootObjAsSurd(sexpr)
-    if (surdResult) {
-      debugLog(`Z3 returned root-obj for ${name}: ${sexpr} -> ${exactToString(surdResult)}`)
-      assignments[name] = surdResult
-      continue
-    }
-
-    // For anything else, fall back to float
-    // Try to evaluate numerically using the S-expression parser
-    const floatVal = parseFloat(sexpr)
-    if (!isNaN(floatVal)) {
-      assignments[name] = exactFromFloat(floatVal)
-    } else {
-      // Use parse_and_evaluate which handles root-obj (algebraic numbers)
-      try {
-        const parsed_s = parse_s(sexpr)
-        const evaluatedVal = parse_and_evaluate(parsed_s)
-        debugLog(`Z3 returned algebraic expression for ${name}: ${sexpr} -> ${evaluatedVal}`)
-        assignments[name] = exactFromFloat(evaluatedVal)
-      } catch (e) {
-        debugLog(`Z3 returned non-parseable expression for ${name}: ${sexpr}, defaulting to 0`)
-        assignments[name] = exactFromFloat(0)  // Default to 0 if we can't parse
-      }
-    }
+    exact[name] = exactFromFloat(approximation)
   }
 
-  return assignments
-}
-
-/**
- * Extract all variable values from a Z3 model, keyed by variable name.
- * This handles any variable format (a_1, a_1_1, _p0, etc.)
- */
-export const model_to_named_assignments = async <CtxKey extends string>(
-  ctx: Context<CtxKey>,
-  model: Model<CtxKey>
-): Promise<Record<string, number>> => {
-  const assignments: Record<string, number> = {}
-
-  for (const decl of model.decls()) {
-    if (decl.arity() !== 0) {
-      continue
-    }
-    const name = decl.name().toString()
-    const expr = await ctx.simplify(model.eval(decl.call()))
-    const sexpr = expr.sexpr()
-
-    // Try to parse the value as a number
-    const value = parseFloat(sexpr)
-    if (!isNaN(value)) {
-      assignments[name] = value
-    } else {
-      // Handle rational numbers like (/ 1 2) or more complex expressions
-      const ratMatch = sexpr.match(/^\(\/ (-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)$/)
-      if (ratMatch) {
-        assignments[name] = parseFloat(ratMatch[1]) / parseFloat(ratMatch[2])
-      } else {
-        // For other complex expressions, try to extract a simple value
-        const simpleMatch = sexpr.match(/^(-?\d+(?:\.\d+)?)$/)
-        if (simpleMatch) {
-          assignments[name] = parseFloat(simpleMatch[1])
-        }
-        // Skip values we can't parse
-      }
-    }
-  }
-
-  return assignments
+  return { outputs, exact }
 }
 
 export const model_to_assignments = async <CtxKey extends string>(ctx: Context<CtxKey>, model: Model<CtxKey>): Promise<Record<number, ModelAssignmentOutput>> => {
@@ -1342,16 +1300,7 @@ export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, 
   } else if (expr.tag === 'plus') {
     return ctx.Sum(sub(expr.left), sub(expr.right))
   } else if (expr.tag === 'power') {
-    const integerLiteral = (value: RealExpr): number | undefined => {
-      if (value.tag === 'literal' && Number.isSafeInteger(value.value)) return value.value
-      if (value.tag === 'negative' && value.expr.tag === 'literal' && Number.isSafeInteger(value.expr.value)) return -value.expr.value
-      return undefined
-    }
-    const exponent = integerLiteral(expr.exponent)
-    if (exponent === undefined) throw new Error('Model evaluator exponentiation requires an integer literal exponent.')
-    if (Math.abs(exponent) > MAX_ABS_SOLVER_EXPONENT) {
-      throw new Error(`Exponent magnitude must be at most ${MAX_ABS_SOLVER_EXPONENT}; received ${exponent}.`)
-    }
+    const exponent = checked_integer_exponent(expr.base, expr.exponent)
     const base = sub(expr.base)
     const product = (count: number): Arith<CtxKey> => count === 0
       ? ctx.Real.val(1)
@@ -1366,7 +1315,7 @@ export const real_expr_to_arith = <CtxKey extends string>(ctx: Context<CtxKey>, 
       return ctx.Sum(first_var_expr, ...rest_var_exprs)
     }
   } else if (expr.tag === 'variable') {
-    return ctx.Const(expr.id, ctx.Real.sort())
+    return ctx.Const(real_variable_id(expr.id), ctx.Real.sort())
   } else {
     return fallthrough('real_expr_to_arith', expr)
   }
@@ -1497,12 +1446,20 @@ export type WrappedSolverResult =
   | {
     status: 'sat'
     state_assignments: Record<number, ModelAssignmentOutput>
-    named_assignments: Record<string, number>  // All variable values keyed by name (floats - for backward compat)
-    named_assignments_exact: Record<string, ExactNumber>  // All variable values as exact numbers (rational or float)
+    // The three records below hold model values keyed by name. From
+    // WrappedSolver.solve they hold every constant of the Z3 model under its
+    // SMT-LIB name (a_1_1, _p0, v_x, ...).
+    named_assignments: Record<string, number>  // Floats, for backward compatibility.
+    named_assignments_exact: Record<string, ExactNumber>  // Exact where possible (see NamedModelValues).
+    named_assignment_outputs: Record<string, ModelAssignmentOutput>  // Z3's own exact values, for display.
+    // Values of the user's real variables, keyed by the name the user typed.
+    // WrappedSolver.solve leaves it empty; its callers fill it in.
+    variable_assignments: Record<string, ModelAssignmentOutput>
     evaluate(tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput>
   }
   | { status: 'unsat' }
-  | { status: 'unknown' }
+  // `reason` is Z3's own explanation, e.g. 'timeout'.
+  | { status: 'unknown', reason?: string }
   | { status: 'exception', message: string }
   | { status: 'cancelled' }
 
@@ -1560,12 +1517,22 @@ export const pr_sat_wrapped = async (
       throw new Error('Oh no error when trying to calculate eliminated variable!')
     }
 
+    const variable_assignments: Record<string, ModelAssignmentOutput> = {}
+    for (const id of tt.variables.real) {
+      const value = await result.evaluate(tt, { tag: 'real_expr', real_expr: { tag: 'variable', id } })
+      if (value.tag !== 'result') {
+        throw new Error(`Unable to read the value of variable '${id}' from the model.`)
+      }
+      variable_assignments[id] = value.result
+    }
+
     return {
       constraints: output_constraints,
       smtlib_input: smtlib_string + `\n(check-sat)\n(get-model)`,
       solver_output: {
         ...result,
         state_assignments: { ...result.state_assignments, [index_to_eliminate]: elim_var_value.result },
+        variable_assignments,
       }
     }
   } else {
@@ -1602,7 +1569,7 @@ export const run_solve_cancel_logic = async <R>(
   const user_cancel = new Promise<{ tag: 'cancelled' }>((resolve) => {
     abort_signal?.addEventListener('abort', () => {
       resolve({ tag: 'cancelled' })
-    })
+    }, { once: true })
   })
 
   const run = on_run(abort_signal).then((r) => ({ tag: 'finished' as const, result: r }))
@@ -1632,10 +1599,36 @@ export const run_solve_cancel_logic = async <R>(
   }
 }
 
+type Z3Interface = Z3HighLevel & Z3LowLevel
+
+// Stops the worker threads of a Z3 instance that is being replaced. Without
+// this the old instance keeps its 2 GB heap and threads (possibly still
+// running an abandoned solve) for as long as the page stays open.
+const terminate_z3_threads = (z3_interface: Z3Interface | undefined): void => {
+  try {
+    const em = (z3_interface as { em?: { PThread?: { terminateAllThreads?: () => void } } } | undefined)?.em
+    em?.PThread?.terminateAllThreads?.()
+  } catch (error) {
+    console.error('Unable to stop the previous Z3 instance', error)
+  }
+}
+
 export class WrappedSolver {
   private reinitialize_in_flight: Promise<void> | undefined
+  // One context per Z3 instance, shared by every solve. z3-solver never frees
+  // a context, so a context per solve exhausts Z3's fixed 2 GB heap after
+  // roughly two hundred solves. The LPS solver makes one solve per layer
+  // bound, so it used to reach that limit even sooner.
+  private context: Context<'main'> | undefined
 
-  constructor(private z3_interface: (Z3HighLevel & Z3LowLevel) | undefined, private readonly init: () => Promise<(Z3HighLevel & Z3LowLevel) | undefined>) {
+  constructor(private z3_interface: Z3Interface | undefined, private readonly init: () => Promise<Z3Interface | undefined>) {
+  }
+
+  private get_context(z3_interface: Z3Interface): Context<'main'> {
+    if (this.context === undefined) {
+      this.context = z3_interface.Context('main')
+    }
+    return this.context
   }
 
   private async reinitialize(): Promise<void> {
@@ -1645,8 +1638,12 @@ export class WrappedSolver {
 
     const pending = (async () => {
       const old = this.z3_interface
-      this.z3_interface = await this.init()
-      debugLog('reinitialized?', old !== this.z3_interface)
+      const fresh = await this.init()
+      this.z3_interface = fresh
+      this.context = undefined
+      if (fresh !== undefined && fresh !== old) {
+        terminate_z3_threads(old)
+      }
     })()
     this.reinitialize_in_flight = pending
     try {
@@ -1656,43 +1653,46 @@ export class WrappedSolver {
     }
   }
 
-  // async solve(smtlib_lines: S[], abort_signal?: AbortSignal, cancel_fallback?: () => Promise<undefined>): Promise<WrappedSolverResult> {
   async solve(smtlib_string: string, abort_signal?: AbortSignal, cancel_fallback?: () => Promise<undefined>, timeout_ms?: number): Promise<WrappedSolverResult> {
-    // This function is about to get more complicated -- yay!
     // On cancel, attempt interrupt.
     // If the interrupt succeeds within a certain timeout, resolve with a 'cancel' status.
     // If the interrupt does NOT succeed within the timeout, resolve anyway with a 'cancel' status.
     // Otherwise everything else should resolve normally.
-    // This logic is complex enough it might be a good idea to make this mockable.
 
-    // const used_ctx = this.z3_interface.Context('main')
-    // const solver = new used_ctx.Solver('QF_NRA')
-    // const smtlib_lines_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
+    // Set by on_cancel so that on_slow_cancel never loads a second Z3 instance.
+    let cancel_reinitialization: Promise<void> | undefined
 
     return await run_solve_cancel_logic<WrappedSolverResult>(
       async (abort_signal?: AbortSignal): Promise<WrappedSolverResult> => {  // on_run
-        if (this.z3_interface === undefined) {
+        const z3_interface = this.z3_interface
+        if (z3_interface === undefined) {
           return { status: 'cancelled' }
         }
 
-        const used_ctx = this.z3_interface.Context('main')
+        const used_ctx = this.get_context(z3_interface)
         const solver = new used_ctx.Solver('QF_NRA')
+        // The model holds its own reference, so the solver can be freed as
+        // soon as this solve is over.
+        const release_solver = () => {
+          try {
+            solver.release()
+          } catch (error) {
+            console.error('Unable to release the Z3 solver', error)
+          }
+        }
         if (timeout_ms !== undefined) {
           solver.set("timeout", timeout_ms)
         }
-        // const smtlib_lines_string = smtlib_lines.map((s) => s_to_string(s, false)).join('\n')
-        const smtlib_lines_string = smtlib_string
 
         try {
-          solver.fromString(smtlib_lines_string)
+          solver.fromString(smtlib_string)
         } catch (e: any) {
-          console.error('smtlib_lines:\n', smtlib_lines_string)
+          console.error('smtlib_lines:\n', smtlib_string)
+          release_solver()
           throw e
         }
 
-        // let interrupted = false
         const on_abort = () => {
-          // interrupted = true
           used_ctx.interrupt()
         }
         abort_signal?.addEventListener('abort', on_abort)
@@ -1704,34 +1704,73 @@ export class WrappedSolver {
             const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
               return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
             }
+            // Z3's decimal expansion of a value, e.g. "1.25992104989487316?"
+            // (parseFloat ignores the trailing "?"). Used only for algebraic
+            // numbers of degree three or more, which have no exact ExactNumber.
+            const approximate = (value: Expr<'main'>): number | undefined => {
+              try {
+                return parseFloat(z3_interface.Z3.get_numeral_decimal_string(used_ctx.ptr, value.ast, 17))
+              } catch {
+                return undefined
+              }
+            }
             const state_assignments = await model_to_assignments(used_ctx, model)
-            const named_assignments = await model_to_named_assignments(used_ctx, model)
-            const named_assignments_exact = await model_to_named_assignments_exact(used_ctx, model)
-            return { status: 'sat', evaluate, state_assignments, named_assignments, named_assignments_exact }
+            const named_values = await model_to_named_values(used_ctx, model, approximate)
+            const named_assignments = Object.fromEntries(Object.entries(named_values.exact).map(([name, value]) => [name, exactToFloat(value)]))
+            return {
+              status: 'sat',
+              evaluate,
+              state_assignments,
+              named_assignments,
+              named_assignments_exact: named_values.exact,
+              named_assignment_outputs: named_values.outputs,
+              variable_assignments: {},
+            }
+          } else if (result === 'unknown') {
+            let reason: string | undefined
+            try {
+              reason = solver.reasonUnknown()
+            } catch {
+              reason = undefined
+            }
+            return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
           } else {
             return { status: result }
           }
         } catch (e: any) {
-          return { status: 'exception', message: e.message }
+          const message = String(e?.message ?? e)
+          if (/abort|out of memory|\boom\b/i.test(message)) {
+            // Z3 itself died (typically it ran out of memory on a very hard
+            // problem). That instance cannot be used again, so load a fresh
+            // one; otherwise every later solve would fail until a page reload.
+            void this.reinitialize().catch((error) => {
+              console.error('Z3 reinitialization failed after a Z3 abort', error)
+            })
+          }
+          return { status: 'exception', message }
         } finally {
           abort_signal?.removeEventListener('abort', on_abort)
+          release_solver()
         }
 
       },
       async () => {  // on_cancel
         // Reinitialize Z3 after any cancel - the context may be in a bad state after interrupt
-        await this.reinitialize()
+        cancel_reinitialization = this.reinitialize()
+        await cancel_reinitialization
         return { status: 'cancelled' }
       },
       async () => {  // on_slow_cancel
-        debugLog('attempting slow cancel...')
         await cancel_fallback?.()
-        void this.reinitialize().catch((error) => {
+        // on_cancel has already started loading a fresh Z3 instance. Reuse
+        // that reload (finished or not) and do not make the cancellation
+        // result wait for it.
+        void (cancel_reinitialization ?? this.reinitialize()).catch((error) => {
           console.error('Z3 reinitialization failed after cancellation', error)
         })
         return { status: 'cancelled' }
       },
-      2 * 2000,  // two seconds before slow_cancel
+      4000,  // milliseconds of waiting for a clean interrupt before the slow cancel
       abort_signal,
     )
   }

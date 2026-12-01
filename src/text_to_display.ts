@@ -3,13 +3,13 @@ import { el, math_el, tel } from "./el";
 import { assert, assert_exists, fallthrough, sleep } from "./utils";
 import { parse_constraint, parse_constraint_or_real_expr } from "./parser";
 import { letter_string, TruthTable, variables_in_constraints, LetterSet, free_variables_in_constraint_or_real_expr, free_real_variables_in_constraint_or_real_expr } from "./pr_sat";
-import { FancyEvaluatorOutput, init_z3, ModelAssignmentOutput, PrSATResult, WrappedSolver, WrappedSolverResult, exactToString, exactToFloat } from "./z3_integration";
+import { FancyEvaluatorOutput, init_z3, ModelAssignmentOutput, PrSATResult, WrappedSolver, WrappedSolverResult, exactToString, exactToFloat, exact_coefficients, exact_number_to_model_assignment_output, model_assignment_output_to_exact, model_assignment_output_to_string } from "./z3_integration";
 import { s_to_string } from "./s";
 import { ConstraintOrRealExpr, PrSat } from "./types";
 import { InputBlockLogic } from "./display_logic";
 import { constraint_to_html, real_expr_to_html } from "./prsat_to_html";
 import { generic_input_block, split_input, SplitInput } from "./block_playground";
-import { generateAllPropositions, propositionLabel, propositionDNF, computeConditionalProbabilityTable, PopperModel, evaluateWithPopperModelExact, verifyPopperAxioms, AxiomCheckResult } from "./popper";
+import { generateAllPropositions, propositionLabel, propositionDNF, computeConditionalProbabilityTable, PopperModel, evaluateWithPopperModelExact, hasUndefinedTerm, isDivisionByZero, verifyPopperAxioms, AxiomCheckResult } from "./popper";
 import { solveLPS, lpsModelToPopperModel, LPSSolverResult } from "./lps_solver";
 
 import * as TestId from '../tests/test_ids'
@@ -571,24 +571,25 @@ const hasMathMLSupport = () => {
 //   return { element, all_constraints, get_fields, set_fields, refresh }
 // }
 
-const display_polynomial_coefficient = (c: number): Node => {
-  if (c < 0) {
+// Polynomial coefficients are exact integers of any size (see exact_coefficients).
+const display_polynomial_coefficient = (c: bigint): Node => {
+  if (c < 0n) {
     return math_el('mrow', {}, math_el('mo', {}, '-'), math_el('mi', {}, (-c).toString()))
   } else {
     return math_el('mi', {}, c.toString())
   }
 }
 
-const display_polynomial_term = (c: number, degree: number): Node => {
-  assert(c !== 0, 'coefficient === zero so it shouldn\'t be displayed!')
+const display_polynomial_term = (c: bigint, degree: number): Node => {
+  assert(c !== 0n, 'coefficient === zero so it shouldn\'t be displayed!')
   const dc = display_polynomial_coefficient
   if (degree === 0) {
     return dc(c)
   } else if (degree === 1) {
     const x = math_el('mi', {}, 'x')
-    if (c === 1) {
+    if (c === 1n) {
       return x
-    } else if (c === -1) {
+    } else if (c === -1n) {
       return math_el('mrow', {}, math_el('mo', {}, '-'), x)
     } else {
       const m = math_el('mo', {}, '*')
@@ -596,10 +597,10 @@ const display_polynomial_term = (c: number, degree: number): Node => {
     }
   } else {
     // degree ≥ 2.
-    const x = math_el('msup', {}, math_el('mi', {}, 'x'), dc(degree))
-    if (c === 1) {
+    const x = math_el('msup', {}, math_el('mi', {}, 'x'), dc(BigInt(degree)))
+    if (c === 1n) {
       return x
-    } else if (c === -1) {
+    } else if (c === -1n) {
       return math_el('mrow', {}, math_el('mo', {}, '-'), x)
     } else {
       const m = math_el('mo', {}, '*')
@@ -608,51 +609,43 @@ const display_polynomial_term = (c: number, degree: number): Node => {
   }
 }
 
-const display_polynomial = (coefficients: number[]): Node => {
+const display_polynomial = (coefficients: bigint[]): Node => {
   const final_node = math_el('mrow', {})
   const terms = coefficients
     .map((c, index) => ({ c, degree: coefficients.length - index - 1 }))
-    .filter(({ c }) => c !== 0)
+    .filter(({ c }) => c !== 0n)
   if (terms.length === 0) return math_el('mn', {}, '0')
   for (const [index, { c, degree }] of terms.entries()) {
-    if (index > 0) final_node.appendChild(math_el('mo', {}, c < 0 ? '-' : '+'))
-    final_node.appendChild(display_polynomial_term(index === 0 ? c : Math.abs(c), degree))
+    if (index > 0) final_node.appendChild(math_el('mo', {}, c < 0n ? '-' : '+'))
+    final_node.appendChild(display_polynomial_term(index === 0 || c >= 0n ? c : -c, degree))
   }
   return final_node
 }
 
-const number_to_model_assignment_output = (n: number): ModelAssignmentOutput => {
-  if (n < 0) {
-    return { tag: 'negative', inner: { tag: 'literal', value: -n } }
+// Splits a displayed value into its sign and magnitude, whichever way the
+// sign is written, so that a surd can be shown as `a - |b|√c`.
+const split_sign = (ma: ModelAssignmentOutput): { negative: boolean, magnitude: ModelAssignmentOutput } => {
+  if (ma.tag === 'negative') {
+    const inner = split_sign(ma.inner)
+    return { negative: !inner.negative, magnitude: inner.magnitude }
+  } else if (ma.tag === 'literal' && ma.value < 0) {
+    const magnitude: ModelAssignmentOutput = ma.source === undefined
+      ? { tag: 'literal', value: -ma.value }
+      : { tag: 'literal', value: -ma.value, source: ma.source.replace(/^-/, '') }
+    return { negative: true, magnitude }
+  } else if (ma.tag === 'rational') {
+    const numerator = split_sign(ma.numerator)
+    const denominator = split_sign(ma.denominator)
+    return {
+      negative: numerator.negative !== denominator.negative,
+      magnitude: { tag: 'rational', numerator: numerator.magnitude, denominator: denominator.magnitude },
+    }
   } else {
-    return { tag: 'literal', value: n }
+    return { negative: false, magnitude: ma }
   }
 }
 
 const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
-  const wrap = (ma: ModelAssignmentOutput): Node => {
-    if (ma.tag === 'negative') {
-      const lp = math_el('mo', {}, '(')
-      const rp = math_el('mo', {}, ')')
-      return math_el('mrow', {}, lp, sub(ma), rp)
-    } else {
-      return sub(ma)
-    }
-  }
-  const quad_root_to_display = (a: ModelAssignmentOutput, b: ModelAssignmentOutput, c: ModelAssignmentOutput, index: number): Node => {
-    const b_2 = math_el('msup', {}, wrap(b), math_el('mi', {}, '2'))
-    const _4ac = math_el('mrow', {},
-      math_el('mi', {}, '4'),
-      math_el('mo', {}, '*'), wrap(a),
-      math_el('mo', {}, '*'), wrap(c))
-    const det = math_el('mrow', {}, b_2, math_el('mo', {}, '-'), _4ac)
-    const sqrt_det = math_el('msqrt', {}, det)
-    assert(index === 1 || index === 2, `Expected root-obj index to equal 1 or 2!\nactual: ${index}`)
-    const pm = math_el('mo', {}, index === 1 ? '-' : '+')
-    const num = math_el('mrow', {}, math_el('mrow', {}, math_el('mo', {}, '-'), wrap(b)), pm, sqrt_det)
-    const den = math_el('mrow', {}, math_el('mi', {}, '2'), math_el('mo', {}, '*'), wrap(a))
-    return math_el('mfrac', {}, num, den)
-  }
   const sub = (ma: ModelAssignmentOutput): Node => {
     if (ma.tag === 'literal') {
       return ma.source === undefined ? numberToMathML(ma.value) : math_el('mn', {}, ma.source)
@@ -660,61 +653,43 @@ const model_assignment_display = (ma: ModelAssignmentOutput): Node => {
       return math_el('mrow', {}, math_el('mo', {}, '-'), sub(ma.inner))
     } else if (ma.tag === 'rational') {
       return math_el('mfrac', {}, sub(ma.numerator), sub(ma.denominator))
-    } else if (ma.tag === 'root-obj') {
-      return quad_root_to_display(ma.a, ma.b, ma.c, ma.index)
+    } else if (ma.tag === 'root-obj' || ma.tag === 'generic-root-obj') {
+      // A root of a linear or quadratic polynomial has an exact closed form.
+      // It is computed on integers of any size, never on doubles.
+      const exact = model_assignment_output_to_exact(ma)
+      if (exact !== undefined) {
+        const closed_form = sub(exact_number_to_model_assignment_output(exact))
+        if (exact.tag !== 'surd') {
+          return closed_form
+        }
+        const approx = math_el('mrow', {},
+          math_el('mo', { style: 'padding-left: 0.3em' }, '≈'),
+          math_el('mn', {}, exactToFloat(exact).toFixed(4)))
+        return math_el('mrow', {}, closed_form, approx)
+      }
+      if (ma.tag === 'generic-root-obj') {
+        return math_el('mrow', {}, math_el('mtext', {}, `Root #${ma.index} of `), math_el('mpadded', { lspace: '0.2em' }, display_polynomial(exact_coefficients(ma))))
+      }
+      return math_el('mtext', {}, model_assignment_output_to_string(ma))
     } else if (ma.tag === 'surd') {
       // Display a + b√c
       const sqrtC = math_el('msqrt', {}, math_el('mn', {}, ma.cSource ?? ma.c.toString()))
 
-      // Check if a is zero
       const aIsZero = ma.a.tag === 'literal' && ma.a.value === 0
-      // Check if b is 1, -1, or other
-      const bIsOne = ma.b.tag === 'literal' && ma.b.value === 1
-      const bIsNegOne = ma.b.tag === 'literal' && ma.b.value === -1
-      const bIsNeg = ma.b.tag === 'negative' || bIsNegOne ||
-        (ma.b.tag === 'literal' && ma.b.value < 0) ||
-        (ma.b.tag === 'rational' && ma.b.numerator.tag === 'literal' && ma.b.numerator.value < 0)
-
-      // Get the absolute value of b for display
-      const absB = bIsNegOne ? { tag: 'literal' as const, value: 1 }
-        : (ma.b.tag === 'literal' && ma.b.value < 0) ? { tag: 'literal' as const, value: -ma.b.value }
-        : (ma.b.tag === 'negative') ? ma.b.inner
-        : ma.b
+      // The sign of b is written as the operator, followed by |b|.
+      const { negative: bIsNeg, magnitude: absB } = split_sign(ma.b)
+      const absBIsOne = absB.tag === 'literal' && absB.value === 1
+      const sqrtTerm = absBIsOne ? sqrtC : math_el('mrow', {}, sub(absB), sqrtC)
 
       if (aIsZero) {
         // Just b√c
-        if (bIsOne) return sqrtC
-        if (bIsNegOne) return math_el('mrow', {}, math_el('mo', {}, '-'), sqrtC)
-        if (bIsNeg) return math_el('mrow', {}, math_el('mo', {}, '-'), sub(absB), sqrtC)
-        return math_el('mrow', {}, sub(ma.b), sqrtC)
+        return bIsNeg ? math_el('mrow', {}, math_el('mo', {}, '-'), sqrtTerm) : sqrtTerm
       }
 
       // a + b√c or a - |b|√c
-      const aNode = sub(ma.a)
-      if (bIsOne) {
-        return math_el('mrow', {}, aNode, math_el('mo', {}, '+'), sqrtC)
-      }
-      if (bIsNegOne) {
-        return math_el('mrow', {}, aNode, math_el('mo', {}, '-'), sqrtC)
-      }
-      if (bIsNeg) {
-        return math_el('mrow', {}, aNode, math_el('mo', {}, '-'), sub(absB), sqrtC)
-      }
-      return math_el('mrow', {}, aNode, math_el('mo', {}, '+'), sub(ma.b), sqrtC)
+      return math_el('mrow', {}, sub(ma.a), math_el('mo', {}, bIsNeg ? '-' : '+'), sqrtTerm)
     } else if (ma.tag === 'unknown') {
       return math_el('mtext', {}, s_to_string(ma.s))
-      // return math_el('mtext', {}, 'something!')
-    } else if (ma.tag === 'generic-root-obj') {
-      if (ma.degree === 2) {
-        return quad_root_to_display(
-          number_to_model_assignment_output(ma.coefficients[0]),
-          number_to_model_assignment_output(ma.coefficients[1]),
-          number_to_model_assignment_output(ma.coefficients[2]),
-          ma.index)
-      }
-      // return sub({ tag: 'unknown', s: ['root-obj', poly_s(ma.coefficients), ma.index.toString()] })
-      // return math_el('mtext', {}, model_assignment_output_to_string(ma))
-      return math_el('mrow', {}, math_el('mtext', {}, `Root #${ma.index} of `), math_el('mpadded', { lspace: '0.2em' }, display_polynomial(ma.coefficients)))
     } else {
       return fallthrough('model_assignment_to_display', ma)
     }
@@ -1035,6 +1010,22 @@ function numberToMathML(value: number): Node {
   return math_el('mn', {}, value.toFixed(4).replace(/\.?0+$/, ''))
 }
 
+// Values of the user's real variables. These are part of the model but are
+// not entries of the conditional probability table.
+const variables_display = (variable_assignments: Record<string, ModelAssignmentOutput>): HTMLElement => {
+  const body = el('tbody', {})
+  const head = el('thead', {}, el('tr', {}, el('th', { class: 'dv' }, 'Variable'), el('th', {}, 'Value')))
+  for (const name of Object.keys(variable_assignments).sort()) {
+    body.appendChild(el('tr', {},
+      el('td', { class: 'dv' }, math_el('math', {}, math_el('mi', {}, name))),
+      tel(TestId.variable_value(name), 'td', {}, model_assignment_display(variable_assignments[name]))))
+  }
+  return tel(TestId.variable_table, 'table', { style: 'margin-top: 0.4em; margin-bottom: 0.6em;' }, head, body)
+}
+
+const has_variables = (variable_assignments: Record<string, ModelAssignmentOutput>): boolean =>
+  Object.keys(variable_assignments).length > 0
+
 // const simple_options_display = <const Options extends string[]>(test_id_prefix: string, options: Options, def: Options[NumericKeys<Options>]): { element: HTMLElement, options: Editable<Options[NumericKeys<Options>]> } => {
 //   const element = tel(TestId.mode_select_id, 'div', {})
 //   const opts = new Editable<Options[NumericKeys<Options>]>(def)
@@ -1071,6 +1062,9 @@ function numberToMathML(value: number): Node {
 type PopperSATResult = PrSATResult & {
   popperModel?: PopperModel
   lpsResult?: LPSSolverResult
+  // For an 'unknown' result: the message to show, which says so when a time
+  // limit is what stopped the search.
+  unknownMessage?: string
 }
 
 type ModelFinderState2 =
@@ -1155,14 +1149,20 @@ const display_constraint_or_real_expr = (e: ConstraintOrRealExpr, wrap_in_math_e
 type ModelEvaluator = {
   element: HTMLElement
   // multi_input: MultiInput<ConstraintOrRealExpr>
-  refresh: () => void
+  refresh: () => Promise<void>
 }
 
 const fancy_evaluator_result_to_display = (output: FancyEvaluatorOutput): Node => {
   if (output.tag === 'result') {
     return model_assignment_display(output.result)
   } else if (output.tag === 'bool-result') {
-    return math_el('mtext', {}, output.result ? '⊤' : '⊥')
+    const value = math_el('mtext', {}, output.result ? '⊤' : '⊥')
+    if (output.undefined_terms) {
+      // An undefined term makes its own comparison false. Say so, since the
+      // bare truth value can look surprising.
+      return math_el('mrow', {}, value, math_el('mtext', { class: 'undefined-note' }, ` ${Constants.UNDEFINED_TERM_NOTE}`))
+    }
+    return value
   } else if (output.tag === 'undeclared-vars') {
     const fv_str = [...output.variables.real, ...output.variables.sentence].map((v) => {
       if (typeof v === 'string') {
@@ -1239,6 +1239,12 @@ const model_evaluators = (
 
   const refresh = async () => {
     for (const input of eval_block.get_inputs()) {
+      // A pending input has newer text in its textbox than in `text`; its own
+      // debounce will re-evaluate it. Re-setting `text` here would erase what
+      // the user is typing.
+      if (input.get_output().tag === 'pending') {
+        continue
+      }
       await input.text.set(input.text.get())
     }
   }
@@ -1395,7 +1401,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   const z3_status_container = tel(TestId.z3_status, 'div', { style: 'margin-bottom: 0.4em;' })
   const timeout_ms = new Editable(Constants.DEFAULT_SOLVE_TIMEOUT_MS)
   const timeout_input = timeout(timeout_ms)
-  timeout_ms.watch((ms) => { console.log('timeout set to:', ms) })
   const generate_line = el('div', { style: 'display: flex;' },
     generate_button,
     el('div', { style: 'display: flex; flex-direction: column; margin-left: 0.4em;' },
@@ -1406,18 +1411,25 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
     ),
   )
   
-  const set_all_constraints = (all_constraints: Constraint[] | undefined) => {
-    // console.log('on_ready', all_constraints?.map(constraint_to_string))
-    invalidate()
-    if (all_constraints === undefined || all_constraints.length === 0) {
-      generate_button.disabled = true
-    } else {
-      generate_button.disabled = false
-    }
+  // The single place that decides whether Find Model can be clicked: Z3 must
+  // be loaded, no search may be running, and there must be at least one
+  // constraint with every row parsed.
+  const update_generate_button = (): void => {
+    const constraints = constraint_block.get_output()
+    generate_button.disabled =
+      z3_state2.get().tag !== 'ready' ||
+      state2.get().tag === 'looking' ||
+      constraints === undefined ||
+      constraints.length === 0
   }
 
-  constraint_block.on_ready((all_constraints) => {
-    set_all_constraints(all_constraints)
+  const set_all_constraints = () => {
+    invalidate()
+    update_generate_button()
+  }
+
+  constraint_block.on_ready(() => {
+    set_all_constraints()
   })
 
   // const load_z3 = async (): Promise<Context> => {
@@ -1461,28 +1473,31 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   
   // z3_state.watch((state) => {
   z3_state2.watch((state) => {
-    console.log('z3_state change', z3_state2.get())
     z3_status_container.innerHTML = ''
     if (state.tag === 'loading') {
       z3_status_container.append('Loading Z3...')
-      generate_button.disabled = true
     } else if (state.tag === 'ready') {
       // z3_is_ready(state.ctx)
       if (!already_initialized) {
         already_initialized = true
         z3_is_ready_2(state.solver)
       }
-      set_all_constraints(constraint_block.get_output())
+      // Z3 also becomes ready again after a cancel reloads it. Only the
+      // initial 'waiting' display needs refreshing; a finished result (such
+      // as "Solve was cancelled") must stay as it is.
+      if (state2.get().tag === 'waiting') {
+        invalidate()
+      }
     } else if (state.tag === 'error') {
       z3_status_container.append(state.message)
       z3_status_container.style.color = 'red'
       if (state.message === 'Out of memory') {
         z3_status_container.append('.  Try closing and re-opening the tab or window.')
       }
-      generate_button.disabled = true
     } else {
       fallthrough('model_finder_display.z3_state2.watch', state)
     }
+    update_generate_button()
   }).call()
 
   // const z3_is_ready = (ctx: Context) => {
@@ -1493,7 +1508,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   // }
 
   const cancel = (abort_controller: AbortController) => {
-    console.log('cancelling!')
     state_display.innerHTML = ''
     state_display.append(Constants.CANCELLING)
     abort_controller.abort()
@@ -1581,7 +1595,6 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   (async () => {
     const old_constraints_text = localStorage.getItem('constraints')
     if (old_constraints_text !== null) {
-      console.log('Setting from old constraints text')
       const lines = old_constraints_text.split('\n')
       await constraint_block.set_fields(lines)
       localStorage.removeItem('constraints')
@@ -1592,10 +1605,14 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
     try {
       const truth_table = new TruthTable(variables_in_constraints(constraints))
       const abort_controller = new AbortController()
+      const used_timeout_ms = timeout_ms.get()
       state2.set({ tag: 'looking', truth_table, abort_controller })
       model_container.innerHTML = ''
+      // The "Save table as image" control of an earlier solve belongs to that
+      // solve's model, which is no longer on screen.
+      constraints_view.innerHTML = ''
       // Run the LPS solver for PopperSAT
-      const lpsResult = await solveLPS(solver, truth_table, constraints, undefined, abort_controller.signal, timeout_ms.get())
+      const lpsResult = await solveLPS(solver, truth_table, constraints, undefined, abort_controller.signal, used_timeout_ms)
 
       // Convert LPS result to PopperSATResult format
       let popperResult: PopperSATResult
@@ -1623,61 +1640,24 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
             const result = evaluateWithPopperModelExact(tt, popperModel, c_or_re)
 
             if (typeof result === 'boolean') {
-              return { tag: 'bool-result', result }
-            } else {
-              // Convert ExactNumber to ModelAssignmentOutput format
-              if (result.tag === 'rational') {
-                // Return as rational for proper fraction display
-                const r = result.value
-                const literalOutput = (value: bigint): ModelAssignmentOutput => ({
-                  tag: 'literal', value: Number(value), source: value.toString()
-                })
-                if (r.denom === 1n) {
-                  return { tag: 'result', result: literalOutput(r.numer) }
-                }
-                return {
-                  tag: 'result',
-                  result: {
-                    tag: 'rational',
-                    numerator: literalOutput(r.numer),
-                    denominator: literalOutput(r.denom)
-                  }
-                }
-              } else if (result.tag === 'surd') {
-                // Return as surd for exact algebraic display
-                const s = result.value
-                const literalOutput = (value: bigint): ModelAssignmentOutput => ({
-                  tag: 'literal', value: Number(value), source: value.toString()
-                })
-                // Convert rational parts to ModelAssignmentOutput
-                const aOutput = s.a.denom === 1n
-                  ? literalOutput(s.a.numer)
-                  : { tag: 'rational' as const, numerator: literalOutput(s.a.numer), denominator: literalOutput(s.a.denom) }
-                const bOutput = s.b.denom === 1n
-                  ? literalOutput(s.b.numer)
-                  : { tag: 'rational' as const, numerator: literalOutput(s.b.numer), denominator: literalOutput(s.b.denom) }
-                return {
-                  tag: 'result',
-                  result: {
-                    tag: 'surd',
-                    a: aOutput,
-                    b: bOutput,
-                    c: Number(s.c),
-                    cSource: s.c.toString()
-                  }
-                }
-              } else {
-                return { tag: 'result', result: { tag: 'literal', value: result.value } }
-              }
+              // A comparison with an undefined term (a zero denominator) is
+              // false, as in the solver. Flag the result when that happened.
+              return hasUndefinedTerm(tt, popperModel, c_or_re)
+                ? { tag: 'bool-result', result, undefined_terms: true }
+                : { tag: 'bool-result', result }
             }
+            // Rationals and surds are shown exactly; other values as decimals.
+            return { tag: 'result', result: exact_number_to_model_assignment_output(result) }
           } catch (e) {
-            // Division by zero or other error
-            if (e instanceof Error && e.message === 'Division by zero') {
+            // A real expression with an undefined term has no value.
+            if (isDivisionByZero(e)) {
               return { tag: 'div0' }
             }
             throw e
           }
         }
+
+        const variable_assignments = Object.fromEntries(lpsResult.model.realVarAssignments.entries())
 
         popperResult = {
           constraints: { original: constraints, translated: [], extra: [], eliminated: [] },
@@ -1689,7 +1669,9 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
             named_assignments: Object.fromEntries(
               [...lpsResult.model.realVarValues.entries()].map(([id, value]) => [id, exactToFloat(value)])
             ),
-            named_assignments_exact: Object.fromEntries(lpsResult.model.realVarValues.entries())
+            named_assignments_exact: Object.fromEntries(lpsResult.model.realVarValues.entries()),
+            named_assignment_outputs: variable_assignments,
+            variable_assignments,
           },
           popperModel,
           lpsResult
@@ -1701,10 +1683,18 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
           solver_output: { status: 'unsat' }
         }
       } else if (lpsResult.status === 'unknown') {
+        const { reason, time_limit } = lpsResult
+        const unknownMessage =
+          time_limit?.scope === 'total' ? Constants.unknown_after_timeout(Math.round(used_timeout_ms / 1000))
+          : time_limit?.scope === 'check' ? Constants.unknown_after_check_limit(time_limit.limit_ms / 1000, time_limit.layers)
+          : reason !== undefined && reason !== '' && reason !== 'unknown' ? `${Constants.UNKNOWN} (Z3 reports: ${reason})`
+          : Constants.UNKNOWN
         popperResult = {
           constraints: { original: constraints, translated: [], extra: [], eliminated: [] },
           smtlib_input: '',
-          solver_output: { status: 'unknown' }
+          solver_output: reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason },
+          lpsResult,
+          unknownMessage,
         }
       } else if (lpsResult.status === 'error' && lpsResult.message === 'Cancelled') {
         popperResult = {
@@ -1822,24 +1812,27 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
   const timeout_seconds = new Editable(0)
   const { element: timeout_countdown_element, start: start_countdown, cancel: cancel_countdown } = timeout_element(timeout_seconds)
 
-  state2.watch((state, last_state) => {
-    console.log('model_finder state change', state)
+  const refresh_evaluators = (): void => {
+    void evaluators.refresh().catch((error) => console.error('Unable to refresh model evaluators', error))
+  }
 
+  state2.watch((state, last_state) => {
     // Logic
     if (state.tag === 'finished') {
-      if (state.solver_output.solver_output.status === 'sat') {
-        model_assignments2.set({ truth_table: state.truth_table, values: state.solver_output.solver_output.state_assignments })
-        // evaluators.multi_input.refresh()
-        evaluators.refresh()
-      // } else if (state.solver_output.solver_output.) {
-        // evaluators.multi_input.refresh()
-        // evaluators.refresh()
-      } else if (state.solver_output.solver_output.status === 'unsat') {
+      const output = state.solver_output.solver_output
+      if (output.status === 'sat' && (state.truth_table.n_letters() > 0 || has_variables(output.variable_assignments))) {
+        model_assignments2.set({ truth_table: state.truth_table, values: output.state_assignments })
+        refresh_evaluators()
+      } else {
+        // unsat, unknown, cancelled or exception: there is no model. (A model
+        // with neither sentence letters nor variables has nothing to evaluate.)
         model_assignments2.set(undefined)
       }
+    } else if (state.tag === 'exception') {
+      model_assignments2.set(undefined)
     } else if (last_state?.tag !== 'looking' && state.tag === 'looking') {
       start_countdown(timeout_ms.get() / 1000, () => { cancel(state.abort_controller) })
-      evaluators.refresh()
+      refresh_evaluators()
     }
     if (last_state?.tag === 'looking' && state.tag !== 'looking') {
       cancel_countdown()
@@ -1862,23 +1855,22 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       model_part.classList.add('invalidated')
       model_container.innerHTML = ''
       constraints_view.innerHTML = ''
-      const constraints = constraint_block.get_output()
-      generate_button.disabled = constraints === undefined || constraints.length === 0
     } else if (state.tag === 'looking') {
       state_display.innerHTML = ''
       state_display.append(Constants.SEARCH)
       state_display.append(' ')
       state_display.appendChild(timeout_countdown_element)
-      generate_button.disabled = true
       cancel_button.disabled = false
     } else if (state.tag === 'finished') {
-      generate_button.disabled = false
+      // Only a SAT result has a model to evaluate.
+      right_side.innerHTML = ''
       if (state.solver_output.solver_output.status === 'sat') {
         state_display.innerHTML = ''
         state_display.append(Constants.SAT)
 
         // Use the Popper model from the LPS solver result
         const popperModel = state.solver_output.popperModel!
+        const variable_assignments = state.solver_output.solver_output.variable_assignments
 
         const nAtoms = state.truth_table.n_letters()
 
@@ -1887,16 +1879,22 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
         const tableSize = nProps * nProps
 
         model_container.innerHTML = ''
-        right_side.innerHTML = ''
 
-        // Show info about the model and optional table toggle
+        // Show info about the model and optional table toggle. With sentence
+        // letters this line stands for the probability model on screen, so it
+        // carries the `model-table` test id that PrSAT's model table has.
         const modelInfo = nAtoms === 0
           ? el('div', { style: 'margin-bottom: 0.5em;' }, 'Popper model found.')
-          : el('div', { style: 'margin-bottom: 0.5em;' },
+          : tel(TestId.model_table, 'div', { style: 'margin-bottom: 0.5em;' },
             `Popper model found. Conditional probability table: ${nProps} × ${nProps} (${tableSize.toLocaleString()} values). `,
             'Use the evaluator to query specific values.'
           )
         model_container.appendChild(modelInfo)
+
+        // The values of the real variables are part of the model.
+        if (has_variables(variable_assignments)) {
+          model_container.appendChild(variables_display(variable_assignments))
+        }
 
         // Number of atomic sentences determines which options to show:
         // n = 0: show neither (only the trivial proposition exists)
@@ -1952,16 +1950,16 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
           }
         }
 
-        if (nAtoms > 0) {
+        // The evaluator needs something to evaluate: sentence letters or variables.
+        if (nAtoms > 0 || has_variables(variable_assignments)) {
           right_side.appendChild(evaluators.element)
         }
       } else if (state.solver_output.solver_output.status === 'unsat') {
         state_display.innerHTML = ''
         state_display.append(Constants.UNSAT)
-        right_side.innerHTML = ''
       } else if (state.solver_output.solver_output.status === 'unknown') {
         state_display.innerHTML = ''
-        state_display.append(Constants.UNKNOWN)
+        state_display.append(state.solver_output.unknownMessage ?? Constants.UNKNOWN)
       } else if (state.solver_output.solver_output.status === 'cancelled') {
         state_display.innerHTML = ''
         state_display.append(Constants.CANCELLED)
@@ -1979,11 +1977,15 @@ const model_finder_display = (constraint_block: InputBlockLogic<Constraint, Spli
       state_display.innerHTML = ''
       state_display.appendChild(el('span', { style: 'color: red;' },
         tel(TestId.exception_id, 'span', {}, 'Exception! '), state.message))
-      const constraints = constraint_block.get_output()
-      generate_button.disabled = constraints === undefined || constraints.length === 0
+      // A failed solve has no model. Remove whatever an earlier solve left on
+      // screen so it cannot be mistaken for the current result.
+      model_container.innerHTML = ''
+      right_side.innerHTML = ''
+      constraints_view.innerHTML = ''
     } else {
       fallthrough('model_finder_display.state.watch', state)
     }
+    update_generate_button()
   })
 
   return { element, state: state2, start_search_solver, invalidate }

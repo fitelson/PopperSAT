@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest"
 
 import { Random } from "./random"
 import { assert, assert_exists } from "./utils"
-import { evaluate_constraint_2, a2eid, combine_inverse, constraint_builder, eliminate_state_variable_index_in_svs, evaluate_real_expr, evaluate_real_expr_2, evaluate_sentence, parse_s, random_letters_and_assignments, real_expr_to_smtlib, real_expr_to_string, RealExprFuzzer, recursively_evaluate_sentence, SentenceFuzzer, state_from_index, translate_constraint, translate_real_expr, TruthTable, constraint_to_string, evaluate_constraint, ConstraintFuzzer, free_real_variables_in_constraint_or_real_expr, MAX_TRUTH_TABLE_LETTERS } from "./pr_sat"
+import { evaluate_constraint_2, a2eid, combine_inverse, constraint_builder, eliminate_state_variable_index_in_svs, evaluate_real_expr, evaluate_real_expr_2, evaluate_sentence, parse_s, random_letters_and_assignments, real_expr_to_smtlib, real_expr_to_string, RealExprFuzzer, recursively_evaluate_sentence, SentenceFuzzer, state_from_index, translate_constraint, translate_real_expr, TruthTable, constraint_to_string, evaluate_constraint, ConstraintFuzzer, free_real_variables_in_constraint_or_real_expr, MAX_TRUTH_TABLE_LETTERS, MAX_ABS_SOLVER_EXPONENT, MAX_POWER_EXPANSION, checked_integer_exponent, constraints_to_smtlib_lines, translate, variables_in_constraints } from "./pr_sat"
 import { PrSat, PrSatFuncs as PrSatUtils, SentenceMap } from "./types"
 
 type Sentence = PrSat['Sentence']
@@ -391,45 +391,75 @@ describe('*_to_smtlib', () => {
   const [a, b, c, d, e, f, g, h] = [vbl({ id: 'a' }), vbl({ id: 'b' }), vbl({ id: 'c' }), vbl({ id: 'd' }), vbl({ id: 'e' }), vbl({ id: 'f' }), vbl({ id: 'g' }), vbl({ id: 'h' })]
   test('+ (flat)', () => {
     const expr = plus(plus(plus(plus(a, b), c), d), plus(e, plus(f, plus(g, h))))
-    const expected = ['+', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    const expected = ['+', 'v_a', 'v_b', 'v_c', 'v_d', 'v_e', 'v_f', 'v_g', 'v_h']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('* (flat)', () => {
     const expr = multiply(multiply(multiply(multiply(a, b), c), d), multiply(e, multiply(f, multiply(g, h))))
-    const expected = ['*', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    const expected = ['*', 'v_a', 'v_b', 'v_c', 'v_d', 'v_e', 'v_f', 'v_g', 'v_h']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('- (flat)', () => {
     const expr = minus(minus(minus(minus(a, b), c), d), e)
-    const expected = ['-', ['-', ['-', ['-', 'a', 'b'], 'c'], 'd'], 'e']
+    const expected = ['-', ['-', ['-', ['-', 'v_a', 'v_b'], 'v_c'], 'v_d'], 'v_e']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('- (half-flat)', () => {
     const expr = minus(minus(minus(minus(a, b), c), d), minus(e, minus(f, minus(g, h))))
-    const expected = ['-', ['-', ['-', ['-', 'a', 'b'], 'c'], 'd'], ['-', 'e', ['-', 'f', ['-', 'g', 'h']]]]
+    const expected = ['-', ['-', ['-', ['-', 'v_a', 'v_b'], 'v_c'], 'v_d'], ['-', 'v_e', ['-', 'v_f', ['-', 'v_g', 'v_h']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('-', () => {
     const expr = minus(a, minus(b, minus(c, minus(d, e))))
-    const expected = ['-', 'a', ['-', 'b', ['-', 'c', ['-', 'd', 'e']]]]
+    const expected = ['-', 'v_a', ['-', 'v_b', ['-', 'v_c', ['-', 'v_d', 'v_e']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('/ (flat)', () => {
     const expr = divide(divide(divide(divide(a, b), c), d), e)
-    const expected = ['/', ['/', ['/', ['/', 'a', 'b'], 'c'], 'd'], 'e']
+    const expected = ['/', ['/', ['/', ['/', 'v_a', 'v_b'], 'v_c'], 'v_d'], 'v_e']
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('/ (half-flat)', () => {
     const expr = divide(divide(divide(divide(a, b), c), d), divide(e, divide(f, divide(g, h))))
-    const expected = ['/', ['/', ['/', ['/', 'a', 'b'], 'c'], 'd'], ['/', 'e', ['/', 'f', ['/', 'g', 'h']]]]
+    const expected = ['/', ['/', ['/', ['/', 'v_a', 'v_b'], 'v_c'], 'v_d'], ['/', 'v_e', ['/', 'v_f', ['/', 'v_g', 'v_h']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
   test('/', () => {
     const expr = divide(a, divide(b, divide(c, divide(d, e))))
-    const expected = ['/', 'a', ['/', 'b', ['/', 'c', ['/', 'd', 'e']]]]
+    const expected = ['/', 'v_a', ['/', 'v_b', ['/', 'v_c', ['/', 'v_d', 'v_e']]]]
     expect(real_expr_to_smtlib(expr)).toEqual(expected)
   })
+  test('^ expands integer exponents', () => {
+    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: lit({ value: 3 }) })).toEqual(['*', 'v_a', 'v_a', 'v_a'])
+    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: lit({ value: 0 }) })).toEqual('1')
+    expect(real_expr_to_smtlib({ tag: 'power', base: a, exponent: { tag: 'negative', expr: lit({ value: 2 }) } })).toEqual(['/', '1', ['*', 'v_a', 'v_a']])
+  })
+  test('^ rejects exponents large enough to exhaust the browser', () => {
+    expect(() => real_expr_to_smtlib({ tag: 'power', base: a, exponent: lit({ value: MAX_ABS_SOLVER_EXPONENT + 1 }) }))
+      .toThrow(`at most ${MAX_ABS_SOLVER_EXPONENT}`)
+    expect(() => real_expr_to_smtlib({ tag: 'power', base: a, exponent: a })).toThrow('integer literal exponent')
+  })
+  test('nested powers are rejected once they expand past the limit', () => {
+    const raised = (base: RealExpr, exponent: number): RealExpr => ({ tag: 'power', base, exponent: lit({ value: exponent }) })
+    expect(() => real_expr_to_smtlib(raised(raised(a, 1024), 1024))).toThrow('Nested exponents multiply')
+    expect(() => real_expr_to_smtlib(raised(raised(a, 16), 16))).not.toThrow()
+    expect(() => checked_integer_exponent(raised(a, 256), lit({ value: 256 }))).not.toThrow()
+    expect(() => checked_integer_exponent(raised(a, 256), lit({ value: 257 }))).toThrow(`more than ${MAX_POWER_EXPANSION} terms`)
+  })
+  test('variable names cannot collide with SMT-LIB builtins', () => {
+    expect(real_expr_to_smtlib(vbl({ id: 'and' }))).toEqual('v_and')
+    expect(real_expr_to_smtlib(vbl({ id: 'true' }))).toEqual('v_true')
+  })
+  test('free real variables are collected and declared', () => {
+    const constraint = eq(pr({ arg: letter({ id: 'A', index: 0 }) }), vbl({ id: 'x' }))
+    const variables = variables_in_constraints([constraint])
+    expect(variables.real).toEqual(['x'])
+    const tt = new TruthTable(variables)
+    const declarations = constraints_to_smtlib_lines(tt, tt.n_states() - 1, translate(tt, [constraint]))
+    expect(declarations).toContainEqual(['declare-const', 'v_x', 'Real'])
+  })
 })
+
 
 describe('combine_inverse', () => {
   test('[2, 3, 6], [0, 1, 2, 3, 4, 5, 6]', () => {

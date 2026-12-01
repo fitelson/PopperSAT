@@ -6,12 +6,12 @@
  * - For abnormal ψ (zero probability at all layers): P(φ | ψ) = 1 for all φ
  */
 
-import { TruthTable, sentence_builder } from "./pr_sat"
+import { TruthTable, checked_integer_exponent, sentence_builder } from "./pr_sat"
 import { PrSat, SentenceMap } from "./types"
 import {
   ExactNumber, exactAdd, exactSub, exactMul, exactDiv, exactNeg, exactPow,
   exactCompare, exactFromRational, rationalFromDecimalString,
-  exactIsZero, exactToFloat, EXACT_ONE
+  exactIsZero, exactToFloat, EXACT_ONE, DIVISION_BY_ZERO_MESSAGE
 } from "./z3_integration"
 
 type Sentence = PrSat['Sentence']
@@ -342,6 +342,30 @@ type ConstraintOrRealExpr =
   | { tag: 'constraint', constraint: Constraint }
   | { tag: 'real_expr', real_expr: RealExpr }
 
+// Undefined terms.
+//
+// Pr(φ | ψ) is total in Popper's theory, so the only undefined terms are
+// arithmetic ones: a division by zero, or a negative power of zero. The LPS
+// solver guards each comparison with its own denominators, so a comparison
+// with an undefined term is false (and its negation is therefore true). The
+// evaluators below follow the same rule, so that a constraint the solver
+// satisfied also evaluates to true in the model it returned.
+
+/** True for the error an evaluator throws when a denominator is zero in the model. */
+export function isDivisionByZero(error: unknown): boolean {
+  return error instanceof Error && error.message === DIVISION_BY_ZERO_MESSAGE
+}
+
+// The value of `f()`, or undefined when it has an undefined term.
+function definedValue<T>(f: () => T): T | undefined {
+  try {
+    return f()
+  } catch (error) {
+    if (isDivisionByZero(error)) return undefined
+    throw error
+  }
+}
+
 /**
  * Evaluate a RealExpr using a Popper model.
  * Returns the numerical value of the expression.
@@ -386,12 +410,18 @@ export function evaluateRealExpr(
     case 'divide': {
       const denom = evaluate(expr.denominator)
       if (denom === 0) {
-        throw new Error('Division by zero')
+        throw new Error(DIVISION_BY_ZERO_MESSAGE)
       }
       return evaluate(expr.numerator) / denom
     }
-    case 'power':
-      return Math.pow(evaluate(expr.base), evaluate(expr.exponent))
+    case 'power': {
+      const base = evaluate(expr.base)
+      const exponent = evaluate(expr.exponent)
+      if (base === 0 && exponent < 0) {
+        throw new Error(DIVISION_BY_ZERO_MESSAGE)
+      }
+      return Math.pow(base, exponent)
+    }
     default:
       throw new Error(`Unknown RealExpr tag: ${(expr as RealExpr).tag}`)
   }
@@ -406,22 +436,26 @@ export function evaluateConstraint(
   model: PopperModel,
   constraint: Constraint
 ): boolean {
-  const evalReal = (e: RealExpr): number => evaluateRealExpr(tt, model, e)
   const evalCons = (c: Constraint): boolean => evaluateConstraint(tt, model, c)
+  // A comparison with an undefined term is false.
+  const compare = (left: RealExpr, right: RealExpr, holds: (l: number, r: number) => boolean): boolean => {
+    const sides = definedValue(() => [evaluateRealExpr(tt, model, left), evaluateRealExpr(tt, model, right)] as const)
+    return sides !== undefined && holds(sides[0], sides[1])
+  }
 
   switch (constraint.tag) {
     case 'equal':
-      return evalReal(constraint.left) === evalReal(constraint.right)
+      return compare(constraint.left, constraint.right, (l, r) => l === r)
     case 'not_equal':
-      return evalReal(constraint.left) !== evalReal(constraint.right)
+      return compare(constraint.left, constraint.right, (l, r) => l !== r)
     case 'less_than':
-      return evalReal(constraint.left) < evalReal(constraint.right)
+      return compare(constraint.left, constraint.right, (l, r) => l < r)
     case 'less_than_or_equal':
-      return evalReal(constraint.left) <= evalReal(constraint.right)
+      return compare(constraint.left, constraint.right, (l, r) => l <= r)
     case 'greater_than':
-      return evalReal(constraint.left) > evalReal(constraint.right)
+      return compare(constraint.left, constraint.right, (l, r) => l > r)
     case 'greater_than_or_equal':
-      return evalReal(constraint.left) >= evalReal(constraint.right)
+      return compare(constraint.left, constraint.right, (l, r) => l >= r)
     case 'negation':
       return !evalCons(constraint.constraint)
     case 'conjunction':
@@ -515,12 +549,15 @@ export function evaluateRealExprExact(
     case 'divide': {
       const denom = evaluate(expr.denominator)
       if (exactIsZero(denom)) {
-        throw new Error('Division by zero')
+        throw new Error(DIVISION_BY_ZERO_MESSAGE)
       }
       return exactDiv(evaluate(expr.numerator), denom)
     }
 
     case 'power':
+      // The same limits as the solver: an integer literal exponent, and a cap
+      // on nested powers, whose exact values would otherwise grow without bound.
+      checked_integer_exponent(expr.base, expr.exponent)
       return exactPow(evaluate(expr.base), evaluate(expr.exponent))
 
     default:
@@ -536,15 +573,19 @@ export function evaluateConstraintExact(
 ): boolean {
   const evalReal = (expr: RealExpr): ExactNumber => evaluateRealExprExact(tt, model, expr)
   const evalConstraint = (inner: Constraint): boolean => evaluateConstraintExact(tt, model, inner)
-  const compare = (left: RealExpr, right: RealExpr): -1 | 0 | 1 => exactCompare(evalReal(left), evalReal(right))
+  // A comparison with an undefined term is false.
+  const compare = (left: RealExpr, right: RealExpr, holds: (order: -1 | 0 | 1) => boolean): boolean => {
+    const order = definedValue(() => exactCompare(evalReal(left), evalReal(right)))
+    return order !== undefined && holds(order)
+  }
 
   switch (constraint.tag) {
-    case 'equal': return compare(constraint.left, constraint.right) === 0
-    case 'not_equal': return compare(constraint.left, constraint.right) !== 0
-    case 'less_than': return compare(constraint.left, constraint.right) < 0
-    case 'less_than_or_equal': return compare(constraint.left, constraint.right) <= 0
-    case 'greater_than': return compare(constraint.left, constraint.right) > 0
-    case 'greater_than_or_equal': return compare(constraint.left, constraint.right) >= 0
+    case 'equal': return compare(constraint.left, constraint.right, (order) => order === 0)
+    case 'not_equal': return compare(constraint.left, constraint.right, (order) => order !== 0)
+    case 'less_than': return compare(constraint.left, constraint.right, (order) => order < 0)
+    case 'less_than_or_equal': return compare(constraint.left, constraint.right, (order) => order <= 0)
+    case 'greater_than': return compare(constraint.left, constraint.right, (order) => order > 0)
+    case 'greater_than_or_equal': return compare(constraint.left, constraint.right, (order) => order >= 0)
     case 'negation': return !evalConstraint(constraint.constraint)
     case 'conjunction': return evalConstraint(constraint.left) && evalConstraint(constraint.right)
     case 'disjunction': return evalConstraint(constraint.left) || evalConstraint(constraint.right)
@@ -555,8 +596,46 @@ export function evaluateConstraintExact(
 }
 
 /**
+ * True when some term anywhere in `expr` is undefined in the model (a zero
+ * denominator). Unlike the truth value of a constraint, this does not depend
+ * on which branches of a connective had to be evaluated.
+ */
+export function hasUndefinedTerm(
+  tt: TruthTable,
+  model: PopperModel,
+  expr: ConstraintOrRealExpr
+): boolean {
+  const realExprIsUndefined = (e: RealExpr): boolean =>
+    definedValue(() => evaluateRealExprExact(tt, model, e)) === undefined
+
+  const visit = (c: Constraint): boolean => {
+    switch (c.tag) {
+      case 'equal':
+      case 'not_equal':
+      case 'less_than':
+      case 'less_than_or_equal':
+      case 'greater_than':
+      case 'greater_than_or_equal':
+        return realExprIsUndefined(c.left) || realExprIsUndefined(c.right)
+      case 'negation':
+        return visit(c.constraint)
+      case 'conjunction':
+      case 'disjunction':
+      case 'conditional':
+      case 'biconditional':
+        return visit(c.left) || visit(c.right)
+      default:
+        throw new Error(`Unknown Constraint tag: ${(c as Constraint).tag}`)
+    }
+  }
+
+  return expr.tag === 'constraint' ? visit(expr.constraint) : realExprIsUndefined(expr.real_expr)
+}
+
+/**
  * Evaluate a ConstraintOrRealExpr using a Popper model, returning exact values.
  * Returns either a boolean (for constraints) or an ExactNumber (for real expressions).
+ * A real expression with an undefined term throws (see isDivisionByZero).
  */
 export function evaluateWithPopperModelExact(
   tt: TruthTable,
