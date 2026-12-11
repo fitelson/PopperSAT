@@ -1,4 +1,4 @@
-import { Arith, Bool, Context, Expr, init, Model, Z3HighLevel, Z3LowLevel } from "z3-solver"
+import { Arith, Bool, Context, Expr, init, Model, Tactic, Z3HighLevel, Z3LowLevel } from "z3-solver"
 import { match_s, S, spv, clause, s_to_string, default_clause } from "./s"
 import { constraints_to_smtlib_lines, eliminate_state_variable_index, enrich_constraints, parse_s, real_expr_to_smtlib, translate, TruthTable, variables_in_constraints, state_index_id, constraint_to_smtlib, translate_constraint, translate_real_expr, free_variables_in_constraint_or_real_expr as free_sentence_variables_in_constraint_or_real_expr, LetterSet, free_real_variables_in_constraint_or_real_expr, VariableLists, div0_conditions_in_constraint_or_real_expr, translate_constraint_or_real_expr, eliminate_state_variable_index_in_constraint_or_real_expr, MAX_ABS_SOLVER_EXPONENT, checked_integer_exponent, real_variable_id } from "./pr_sat"
 import { ConstraintOrRealExpr, PrSat } from "./types"
@@ -9,13 +9,12 @@ type Constraint = PrSat['Constraint']
 
 const debugLog = (..._args: unknown[]): void => { void _args }
 
+// Set by vite.config.ts in the page's build; absent in the unit tests.
+declare const __Z3_ASSET_VERSION__: string | undefined
+
 export const init_z3 = async (): Promise<Z3HighLevel & Z3LowLevel> => {
-    // debugLog('Initializing z3...')
-    // const init_start = performance.now()
-    const z3_interface = await init()
-    // const init_end = performance.now()
-    // debugLog('done!')
-    // debugLog(`init time: ${(init_end - init_start) / 1000} seconds.`)
+    const version = typeof __Z3_ASSET_VERSION__ === 'string' ? __Z3_ASSET_VERSION__ : undefined
+    const z3_interface = await init(version === undefined ? {} : { locateFile: (file: string, directory: string) => `${directory}${file}?v=${version}` })
     return z3_interface
 }
 
@@ -1613,6 +1612,19 @@ const terminate_z3_threads = (z3_interface: Z3Interface | undefined): void => {
   }
 }
 
+export type PopperSolverStrategy =
+  | { tactic: 'qflra' }
+  | { tactic: 'default' }
+  | { tactic: 'qfnra-nlsat', params?: Record<string, number | boolean> }
+  | { tactic: 'pre-nlsat', params?: Record<string, number | boolean> }
+
+export type PopperSolverAttempt = {
+  smtlib: string
+  strategy: PopperSolverStrategy
+  ms: number
+  full_budget?: boolean
+}
+
 export class WrappedSolver {
   private reinitialize_in_flight: Promise<void> | undefined
   // One context per Z3 instance, shared by every solve. z3-solver never frees
@@ -1620,6 +1632,7 @@ export class WrappedSolver {
   // roughly two hundred solves. The LPS solver makes one solve per layer
   // bound, so it used to reach that limit even sooner.
   private context: Context<'main'> | undefined
+  private tactics = new Map<string, Tactic<'main'>>()
 
   constructor(private z3_interface: Z3Interface | undefined, private readonly init: () => Promise<Z3Interface | undefined>) {
   }
@@ -1627,8 +1640,34 @@ export class WrappedSolver {
   private get_context(z3_interface: Z3Interface): Context<'main'> {
     if (this.context === undefined) {
       this.context = z3_interface.Context('main')
+      this.tactics = new Map()
     }
     return this.context
+  }
+
+  private make_solver(ctx: Context<'main'>, strategy: PopperSolverStrategy) {
+    if (strategy.tactic === 'qflra') return new ctx.Solver('QF_LRA')
+    if (strategy.tactic === 'default') return new ctx.Solver('QF_NRA')
+    if (strategy.tactic === 'pre-nlsat') {
+      const cache_key = JSON.stringify(strategy)
+      let tactic = this.tactics.get(cache_key)
+      if (tactic === undefined) {
+        const inner = strategy.params === undefined || Object.keys(strategy.params).length === 0
+          ? 'qfnra-nlsat'
+          : ctx.With('qfnra-nlsat', strategy.params)
+        tactic = ctx.AndThen('simplify', 'propagate-values', 'solve-eqs', inner)
+        this.tactics.set(cache_key, tactic)
+      }
+      return tactic.solver()
+    }
+    let tactic = this.tactics.get(strategy.tactic)
+    if (tactic === undefined) {
+      tactic = new ctx.Tactic(strategy.tactic)
+      this.tactics.set(strategy.tactic, tactic)
+    }
+    const solver = tactic.solver()
+    for (const [name, value] of Object.entries(strategy.params ?? {})) solver.set(name, value)
+    return solver
   }
 
   private async reinitialize(): Promise<void> {
@@ -1653,106 +1692,134 @@ export class WrappedSolver {
     }
   }
 
-  async solve(smtlib_string: string, abort_signal?: AbortSignal, cancel_fallback?: () => Promise<undefined>, timeout_ms?: number): Promise<WrappedSolverResult> {
-    // On cancel, attempt interrupt.
-    // If the interrupt succeeds within a certain timeout, resolve with a 'cancel' status.
-    // If the interrupt does NOT succeed within the timeout, resolve anyway with a 'cancel' status.
-    // Otherwise everything else should resolve normally.
-
-    // Set by on_cancel so that on_slow_cancel never loads a second Z3 instance.
+  async solve(
+    smtlib_string: string,
+    abort_signal?: AbortSignal,
+    cancel_fallback?: () => Promise<undefined>,
+    timeout_ms?: number,
+    attempts: readonly PopperSolverAttempt[] = [],
+  ): Promise<WrappedSolverResult> {
     let cancel_reinitialization: Promise<void> | undefined
 
     return await run_solve_cancel_logic<WrappedSolverResult>(
-      async (abort_signal?: AbortSignal): Promise<WrappedSolverResult> => {  // on_run
+      async (abort_signal?: AbortSignal): Promise<WrappedSolverResult> => {
         const z3_interface = this.z3_interface
         if (z3_interface === undefined) {
           return { status: 'cancelled' }
         }
 
         const used_ctx = this.get_context(z3_interface)
-        const solver = new used_ctx.Solver('QF_NRA')
-        // The model holds its own reference, so the solver can be freed as
-        // soon as this solve is over.
-        const release_solver = () => {
-          try {
-            solver.release()
-          } catch (error) {
-            console.error('Unable to release the Z3 solver', error)
-          }
-        }
-        if (timeout_ms !== undefined) {
-          solver.set("timeout", timeout_ms)
-        }
-
-        try {
-          solver.fromString(smtlib_string)
-        } catch (e: any) {
-          console.error('smtlib_lines:\n', smtlib_string)
-          release_solver()
-          throw e
-        }
-
         const on_abort = () => {
           used_ctx.interrupt()
         }
         abort_signal?.addEventListener('abort', on_abort)
 
-        try {
-          const result = await solver.check()
-          if (result === 'sat') {
-            const model = solver.model()
-            const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
-              return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
-            }
-            // Z3's decimal expansion of a value, e.g. "1.25992104989487316?"
-            // (parseFloat ignores the trailing "?"). Used only for algebraic
-            // numbers of degree three or more, which have no exact ExactNumber.
-            const approximate = (value: Expr<'main'>): number | undefined => {
-              try {
-                return parseFloat(z3_interface.Z3.get_numeral_decimal_string(used_ctx.ptr, value.ast, 17))
-              } catch {
-                return undefined
-              }
-            }
-            const state_assignments = await model_to_assignments(used_ctx, model)
-            const named_values = await model_to_named_values(used_ctx, model, approximate)
-            const named_assignments = Object.fromEntries(Object.entries(named_values.exact).map(([name, value]) => [name, exactToFloat(value)]))
-            return {
-              status: 'sat',
-              evaluate,
-              state_assignments,
-              named_assignments,
-              named_assignments_exact: named_values.exact,
-              named_assignment_outputs: named_values.outputs,
-              variable_assignments: {},
-            }
-          } else if (result === 'unknown') {
-            let reason: string | undefined
+        const run_attempt = async (
+          input: string,
+          strategy: PopperSolverStrategy,
+          slice_ms?: number,
+        ): Promise<WrappedSolverResult> => {
+          const solver = this.make_solver(used_ctx, strategy)
+          const release_solver = () => {
             try {
-              reason = solver.reasonUnknown()
-            } catch {
-              reason = undefined
+              solver.release()
+            } catch (error) {
+              console.error('Unable to release the Z3 solver', error)
             }
-            return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
-          } else {
-            return { status: result }
           }
-        } catch (e: any) {
-          const message = String(e?.message ?? e)
-          if (/abort|out of memory|\boom\b/i.test(message)) {
-            // Z3 itself died (typically it ran out of memory on a very hard
-            // problem). That instance cannot be used again, so load a fresh
-            // one; otherwise every later solve would fail until a page reload.
-            void this.reinitialize().catch((error) => {
-              console.error('Z3 reinitialization failed after a Z3 abort', error)
-            })
+          if (slice_ms !== undefined) {
+            solver.set("timeout", slice_ms)
           }
-          return { status: 'exception', message }
-        } finally {
-          abort_signal?.removeEventListener('abort', on_abort)
-          release_solver()
+
+          try {
+            solver.fromString(input)
+          } catch (e: any) {
+            console.error('smtlib_lines:\n', input)
+            release_solver()
+            throw e
+          }
+
+          try {
+            const result = await solver.check()
+            if (result === 'sat') {
+              const model = solver.model()
+              const evaluate = async (tt: TruthTable, c_or_re: ConstraintOrRealExpr): Promise<FancyEvaluatorOutput> => {
+                return await fancy_evaluate_constraint_or_real_expr(used_ctx, model, tt, c_or_re)
+              }
+              const approximate = (value: Expr<'main'>): number | undefined => {
+                try {
+                  return parseFloat(z3_interface.Z3.get_numeral_decimal_string(used_ctx.ptr, value.ast, 17))
+                } catch {
+                  return undefined
+                }
+              }
+              const state_assignments = await model_to_assignments(used_ctx, model)
+              const named_values = await model_to_named_values(used_ctx, model, approximate)
+              const named_assignments = Object.fromEntries(Object.entries(named_values.exact).map(([name, value]) => [name, exactToFloat(value)]))
+              return {
+                status: 'sat',
+                evaluate,
+                state_assignments,
+                named_assignments,
+                named_assignments_exact: named_values.exact,
+                named_assignment_outputs: named_values.outputs,
+                variable_assignments: {},
+              }
+            } else if (result === 'unknown') {
+              let reason: string | undefined
+              try {
+                reason = solver.reasonUnknown()
+              } catch {
+                reason = undefined
+              }
+              return reason === undefined ? { status: 'unknown' } : { status: 'unknown', reason }
+            } else {
+              return { status: result }
+            }
+          } catch (e: any) {
+            const message = String(e?.message ?? e)
+            if (/abort|out of memory|\boom\b/i.test(message)) {
+              void this.reinitialize().catch((error) => {
+                console.error('Z3 reinitialization failed after a Z3 abort', error)
+              })
+            }
+            return { status: 'exception', message }
+          } finally {
+            release_solver()
+          }
         }
 
+        const started = performance.now()
+        const planned = attempts.reduce((total, step) => total + (step.full_budget ? 0 : step.ms), 0)
+        const scale = timeout_ms === undefined || planned === 0 ? 1 : Math.min(1, 0.3 * timeout_ms / planned)
+        try {
+          for (const step of attempts) {
+            if (abort_signal?.aborted) return { status: 'cancelled' }
+            const remaining = timeout_ms === undefined ? undefined : timeout_ms - (performance.now() - started)
+            if (remaining !== undefined && remaining <= 0) return { status: 'unknown', reason: 'timeout' }
+            const slice_ms = step.full_budget
+              ? (remaining === undefined ? undefined : Math.max(1, Math.round(remaining)))
+              : remaining === undefined
+                ? step.ms
+                : Math.min(Math.max(1, Math.round(remaining)), Math.max(1, Math.round(step.ms * scale)))
+            let result: WrappedSolverResult
+            try {
+              result = await run_attempt(step.smtlib, step.strategy, slice_ms)
+            } catch (error) {
+              console.error('Skipping a PopperSAT solver attempt', error)
+              continue
+            }
+            if (result.status === 'sat' || result.status === 'unsat') return result
+            if (result.status === 'exception' && /abort|out of memory|\boom\b/i.test(result.message)) return result
+            if (step.full_budget) return result
+          }
+          if (abort_signal?.aborted) return { status: 'cancelled' }
+          const fallback_ms = timeout_ms === undefined ? undefined : Math.max(1, Math.round(timeout_ms - (performance.now() - started)))
+          if (fallback_ms !== undefined && fallback_ms <= 0) return { status: 'unknown', reason: 'timeout' }
+          return await run_attempt(smtlib_string, { tactic: 'default' }, fallback_ms)
+        } finally {
+          abort_signal?.removeEventListener('abort', on_abort)
+        }
       },
       async () => {  // on_cancel
         // Reinitialize Z3 after any cancel - the context may be in a bad state after interrupt

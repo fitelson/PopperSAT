@@ -16,7 +16,7 @@
 import { checked_integer_exponent, literal_to_string, real_variable_id, TruthTable, variables_in_constraints } from "./pr_sat"
 import { PrSat } from "./types"
 import { Proposition, entails, conjoin, PopperModel } from "./popper"
-import { WrappedSolver, WrappedSolverResult, ExactNumber, EXACT_ZERO, EXACT_ONE, exactAdd, exactDiv, exactIsZero, exactToFloat, exactToString, exactFromRational, rationalFromInt, ModelAssignmentOutput } from "./z3_integration"
+import { WrappedSolver, WrappedSolverResult, PopperSolverAttempt, ExactNumber, EXACT_ZERO, EXACT_ONE, exactAdd, exactDiv, exactIsZero, exactToFloat, exactToString, exactFromRational, rationalFromInt, ModelAssignmentOutput } from "./z3_integration"
 
 type RealExpr = PrSat['RealExpr']
 type Constraint = PrSat['Constraint']
@@ -1017,6 +1017,275 @@ export function transformConstraintToStratifiedSMTLIB(
   return { smtlib: transform(constraint), extraConstraints: allExtras }
 }
 
+export type LPSPartition = {
+  buckets: number[][]
+  stateToBucket: number[]
+}
+
+/**
+ * Coarsest distinguishing partition of the 2^N states across every proposition
+ * occurring in the constraints. States in the same bucket are indistinguishable
+ * on every Pr(phi | psi), so every LPS layer needs only one unknown per bucket.
+ */
+export function buildLPSPartition(tt: TruthTable, constraints: Constraint[]): LPSPartition {
+  const numStates = tt.n_states()
+  const props: Proposition[] = []
+
+  const visitReal = (e: RealExpr): void => {
+    if (e.tag === 'given_probability') {
+      const argProp = new Set(tt.compute_dnf(e.arg))
+      const givenProp = new Set(tt.compute_dnf(e.given))
+      props.push(givenProp)
+      props.push(conjoin(argProp, givenProp))
+    } else if (e.tag === 'state_variable_sum') {
+      props.push(new Set(e.indices))
+    } else if (e.tag === 'negative') {
+      visitReal(e.expr)
+    } else if (e.tag === 'plus' || e.tag === 'minus' || e.tag === 'multiply') {
+      visitReal(e.left)
+      visitReal(e.right)
+    } else if (e.tag === 'divide') {
+      visitReal(e.numerator)
+      visitReal(e.denominator)
+    } else if (e.tag === 'power') {
+      visitReal(e.base)
+      visitReal(e.exponent)
+    }
+  }
+
+  const visitConstraint = (c: Constraint): void => {
+    if (c.tag === 'negation') {
+      visitConstraint(c.constraint)
+    } else if (c.tag === 'conjunction' || c.tag === 'disjunction' || c.tag === 'conditional' || c.tag === 'biconditional') {
+      visitConstraint(c.left as Constraint)
+      visitConstraint(c.right as Constraint)
+    } else {
+      visitReal(c.left)
+      visitReal(c.right)
+    }
+  }
+
+  constraints.forEach(visitConstraint)
+
+  const sigMap = new Map<string, number>()
+  const buckets: number[][] = []
+  const stateToBucket = new Array<number>(numStates)
+  for (let s = 0; s < numStates; s++) {
+    const sig = props.map(p => p.has(s) ? '1' : '0').join('')
+    let bi = sigMap.get(sig)
+    if (bi === undefined) {
+      bi = buckets.length
+      sigMap.set(sig, bi)
+      buckets.push([])
+    }
+    buckets[bi].push(s)
+    stateToBucket[s] = bi
+  }
+
+  return { buckets, stateToBucket }
+}
+
+const isLraConstExpr = (e: RealExpr): boolean => {
+  if (e.tag === 'literal') return true
+  if (e.tag === 'negative') return isLraConstExpr(e.expr)
+  if (e.tag === 'divide') return isLraConstExpr(e.numerator) && e.denominator.tag === 'literal' && e.denominator.value !== 0
+  return false
+}
+
+const linearDegreeForLPS = (e: RealExpr): number | undefined => {
+  if (e.tag === 'literal') return 0
+  if (e.tag === 'variable' || e.tag === 'given_probability' || e.tag === 'state_variable_sum') return 1
+  if (e.tag === 'negative') return linearDegreeForLPS(e.expr)
+  if (e.tag === 'plus' || e.tag === 'minus') {
+    const l = linearDegreeForLPS(e.left), r = linearDegreeForLPS(e.right)
+    return l === undefined || r === undefined ? undefined : Math.max(l, r)
+  }
+  if (e.tag === 'multiply') {
+    const l = linearDegreeForLPS(e.left), r = linearDegreeForLPS(e.right)
+    if (l === undefined || r === undefined || l + r > 1) return undefined
+    if (l === 0 && !isLraConstExpr(e.left)) return undefined
+    if (r === 0 && !isLraConstExpr(e.right)) return undefined
+    return l + r
+  }
+  if (e.tag === 'divide') {
+    const l = linearDegreeForLPS(e.numerator)
+    return l !== undefined && isLraConstExpr(e.denominator) && !(e.denominator.tag === 'literal' && e.denominator.value === 0) ? l : undefined
+  }
+  if (e.tag === 'power') {
+    const b = linearDegreeForLPS(e.base)
+    const k = e.exponent.tag === 'literal' ? e.exponent.value : NaN
+    if (b === undefined || !Number.isInteger(k) || k < 0) return undefined
+    return b * k <= 1 ? b * k : undefined
+  }
+  return undefined
+}
+
+const constraintIsLinearForLPS = (c: Constraint): boolean => {
+  if (c.tag === 'negation') return constraintIsLinearForLPS(c.constraint)
+  if (c.tag === 'conjunction' || c.tag === 'disjunction' || c.tag === 'conditional' || c.tag === 'biconditional') {
+    return constraintIsLinearForLPS(c.left as Constraint) && constraintIsLinearForLPS(c.right as Constraint)
+  }
+  const l = linearDegreeForLPS(c.left), r = linearDegreeForLPS(c.right)
+  return l !== undefined && r !== undefined && l <= 1 && r <= 1
+}
+
+export function generateReducedStratifiedSMTLIB(
+  tt: TruthTable,
+  constraints: Constraint[],
+  numLayers: number,
+  partition: LPSPartition,
+): { smtlib: string, isLinear: boolean } {
+  const numBuckets = partition.buckets.length
+  const bucketVar = (layer: number, bi: number): string => `a_${layer}_${bi + 1}`
+
+  const propToBuckets = (prop: Proposition): number[] => {
+    const hit = new Set<number>()
+    for (const s of prop) hit.add(partition.stateToBucket[s])
+    return Array.from(hit).sort((a, b) => a - b)
+  }
+
+  const bucketMassExpr = (layer: number, bucketIndices: number[]): string => {
+    if (bucketIndices.length === 0) return '0'
+    if (bucketIndices.length === numBuckets) return '1'
+    if (bucketIndices.length === 1) return bucketVar(layer, bucketIndices[0])
+    return `(+ ${bucketIndices.map(bi => bucketVar(layer, bi)).join(' ')})`
+  }
+
+  const extras: string[] = []
+  const probVarCache = new Map<string, string>()
+  let freshCount = 0
+  let usedConditionalVar = false
+
+  const pow = (base: string, exponent: number): string => {
+    if (exponent === 0) return '1'
+    if (exponent === 1) return base
+    return `(* ${Array.from({ length: exponent }, () => base).join(' ')})`
+  }
+
+  const transformReal = (e: RealExpr, guards: string[]): string => {
+    if (e.tag === 'literal') return literal_to_string(e)
+    if (e.tag === 'variable') return real_variable_id(e.id)
+    if (e.tag === 'given_probability') {
+      const argProp = new Set(tt.compute_dnf(e.arg))
+      const givenProp = new Set(tt.compute_dnf(e.given))
+      const intersection = conjoin(argProp, givenProp)
+      const givenBuckets = propToBuckets(givenProp)
+      const interBuckets = propToBuckets(intersection)
+
+      // Exact algebraic simplifications before emitting any nonlinear variable:
+      if (givenBuckets.length === 0) return '1'
+      if (interBuckets.length === givenBuckets.length) return '1'
+      // Unconditional Pr(phi | top) is ALWAYS normal at layer 1 with mass 1!
+      // For a compound sum of buckets, bind one cached linear alias variable
+      // so nonlinear constraints stay in compact term coordinates (and linear
+      // problems still stay pure QF_LRA).
+      if (givenBuckets.length === numBuckets) {
+        if (interBuckets.length <= 1) return bucketMassExpr(1, interBuckets)
+        const cacheKey = `${interBuckets.join(',')}|top`
+        const cached = probVarCache.get(cacheKey)
+        if (cached !== undefined) return cached
+        const probVar = `_p${freshCount++}`
+        probVarCache.set(cacheKey, probVar)
+        extras.push(`(declare-const ${probVar} Real)`)
+        extras.push(`(assert (= ${probVar} ${bucketMassExpr(1, interBuckets)}))`)
+        return probVar
+      }
+
+      const cacheKey = `${interBuckets.join(',')}|${givenBuckets.join(',')}`
+      const cached = probVarCache.get(cacheKey)
+      if (cached !== undefined) return cached
+
+      usedConditionalVar = true
+      const probVar = `_p${freshCount++}`
+      probVarCache.set(cacheKey, probVar)
+
+      extras.push(`(declare-const ${probVar} Real)`)
+      extras.push(`(assert (>= ${probVar} 0))`)
+      extras.push(`(assert (<= ${probVar} 1))`)
+
+      const zeroBefore: string[] = []
+      for (let layer = 1; layer <= numLayers; layer++) {
+        const denominator = bucketMassExpr(layer, givenBuckets)
+        const numerator = bucketMassExpr(layer, interBuckets)
+        const firstPositiveAtLayer = smtAnd([...zeroBefore, `(> ${denominator} 0)`])
+        extras.push(`(assert (=> ${firstPositiveAtLayer} (= ${numerator} (* ${probVar} ${denominator}))))`)
+        zeroBefore.push(`(= ${denominator} 0)`)
+      }
+      extras.push(`(assert (=> ${smtAnd(zeroBefore)} (= ${probVar} 1)))`)
+
+      return probVar
+    }
+    if (e.tag === 'negative') return `(- ${transformReal(e.expr, guards)})`
+    if (e.tag === 'plus') return `(+ ${transformReal(e.left, guards)} ${transformReal(e.right, guards)})`
+    if (e.tag === 'minus') return `(- ${transformReal(e.left, guards)} ${transformReal(e.right, guards)})`
+    if (e.tag === 'multiply') return `(* ${transformReal(e.left, guards)} ${transformReal(e.right, guards)})`
+    if (e.tag === 'divide') {
+      const numerator = transformReal(e.numerator, guards)
+      const denominator = transformReal(e.denominator, guards)
+      guards.push(`(not (= ${denominator} 0))`)
+      return `(/ ${numerator} ${denominator})`
+    }
+    if (e.tag === 'power') {
+      const exponent = checked_integer_exponent(e.base, e.exponent)
+      const base = transformReal(e.base, guards)
+      if (exponent >= 0) return pow(base, exponent)
+      const denominator = pow(base, -exponent)
+      guards.push(`(not (= ${denominator} 0))`)
+      return `(/ 1 ${denominator})`
+    }
+    if (e.tag === 'state_variable_sum') {
+      return bucketMassExpr(1, propToBuckets(new Set(e.indices)))
+    }
+    throw new Error(`Unknown RealExpr tag: ${(e as any).tag}`)
+  }
+
+  const transformConstraint = (c: Constraint): string => {
+    if (c.tag === 'negation') return `(not ${transformConstraint(c.constraint)})`
+    if (c.tag === 'conjunction') return `(and ${transformConstraint(c.left as Constraint)} ${transformConstraint(c.right as Constraint)})`
+    if (c.tag === 'disjunction') return `(or ${transformConstraint(c.left as Constraint)} ${transformConstraint(c.right as Constraint)})`
+    if (c.tag === 'conditional') return `(=> ${transformConstraint(c.left as Constraint)} ${transformConstraint(c.right as Constraint)})`
+    if (c.tag === 'biconditional') return `(= ${transformConstraint(c.left as Constraint)} ${transformConstraint(c.right as Constraint)})`
+    const guards: string[] = []
+    const leftSmt = transformReal(c.left, guards)
+    const rightSmt = transformReal(c.right, guards)
+    const opMap: Record<string, string> = {
+      equal: '=',
+      not_equal: 'distinct',
+      less_than: '<',
+      less_than_or_equal: '<=',
+      greater_than: '>',
+      greater_than_or_equal: '>=',
+    }
+    const comparison = c.tag === 'not_equal'
+      ? `(not (= ${leftSmt} ${rightSmt}))`
+      : `(${opMap[c.tag]} ${leftSmt} ${rightSmt})`
+    return guards.length === 0 ? comparison : `(and ${guards.join(' ')} ${comparison})`
+  }
+
+  const bodyAssertions = constraints.map(c => `(assert ${transformConstraint(c)})`)
+  const isLinear = !usedConditionalVar && constraints.every(constraintIsLinearForLPS)
+  const lines: string[] = [`(set-logic ${isLinear ? 'QF_LRA' : 'QF_NRA'})`]
+  for (let k = 1; k <= numLayers; k++) {
+    for (let bi = 0; bi < numBuckets; bi++) {
+      lines.push(`(declare-const ${bucketVar(k, bi)} Real)`)
+    }
+  }
+  lines.push(...generateRealVarDeclarations(variables_in_constraints(constraints).real))
+  for (let k = 1; k <= numLayers; k++) {
+    for (let bi = 0; bi < numBuckets; bi++) {
+      lines.push(`(assert (>= ${bucketVar(k, bi)} 0))`)
+    }
+  }
+  for (let k = 1; k <= numLayers; k++) {
+    const vars = Array.from({ length: numBuckets }, (_, bi) => bucketVar(k, bi))
+    lines.push(vars.length === 1 ? `(assert (= ${vars[0]} 1))` : `(assert (= (+ ${vars.join(' ')}) 1))`)
+  }
+  lines.push(...extras)
+  lines.push(...bodyAssertions)
+
+  return { smtlib: lines.join('\n'), isLinear }
+}
+
 export function generateStratifiedSMTLIB(
   tt: TruthTable,
   constraints: Constraint[],
@@ -1306,6 +1575,7 @@ export async function solveLPS(
     : [maxLayerBound]
   debugLog(`LPS Solver: Max layers = ${maxLayerBound}`)
 
+  const partition = buildLPSPartition(tt, constraints)
   let testedLayerBounds = 0
 
   for (const layerBound of layerBounds) {
@@ -1320,12 +1590,21 @@ export async function solveLPS(
     testedLayerBounds++
 
     let smtlib: string
+    let isLinear = false
     try {
-      smtlib = generateStratifiedSMTLIB(tt, constraints, layerBound)
+      const encoded = generateReducedStratifiedSMTLIB(tt, constraints, layerBound, partition)
+      smtlib = encoded.smtlib
+      isLinear = encoded.isLinear
     } catch (e: any) {
       return { status: 'error', message: e.message ?? String(e) }
     }
     debugLog(`LPS Solver: Stratified SMTLIB (first 500 chars):\n${smtlib.substring(0, 500)}...`)
+
+    const attempts: PopperSolverAttempt[] = isLinear
+      ? [{ smtlib, strategy: { tactic: 'qflra' }, ms: 1000, full_budget: true }]
+      : [
+        { smtlib, strategy: { tactic: 'pre-nlsat', params: { variable_ordering_strategy: 1 } }, ms: 150 },
+      ]
 
     let result: WrappedSolverResult
     let checkTimeoutMs: number | undefined
@@ -1336,7 +1615,7 @@ export async function solveLPS(
       const remainingMs = deadline === undefined ? undefined : Math.max(1, deadline - Date.now())
       checkLimitApplies = remainingMs !== undefined && remainingMs > CHECK_TIME_LIMIT_MS
       checkTimeoutMs = remainingMs === undefined ? undefined : Math.min(remainingMs, CHECK_TIME_LIMIT_MS)
-      result = await solver.solve(smtlib, abortSignal, undefined, checkTimeoutMs)
+      result = await solver.solve(smtlib, abortSignal, undefined, checkTimeoutMs, attempts)
       if (timeoutMs !== undefined) {
         await new Promise<void>(resolve => setTimeout(resolve, 0))
       }
@@ -1350,29 +1629,18 @@ export async function solveLPS(
 
       const layerValues = new Map<number, Map<number, ExactNumber>>()
       for (let k = 1; k <= layerBound; k++) {
-        layerValues.set(k, new Map<number, ExactNumber>())
-      }
-
-      for (const [varName, value] of Object.entries(result.named_assignments_exact)) {
-        const match = varName.match(/^a_(\d+)_(\d+)$/)
-        if (match) {
-          const layer = parseInt(match[1])
-          const stateIndex = parseInt(match[2]) - 1
-          const layerMap = layerValues.get(layer)
-          if (layerMap) {
-            layerMap.set(stateIndex, value)
-            debugLog(`LPS Solver: Set layer ${layer}, state ${stateIndex} = ${exactToString(value)}`)
+        const layerMap = new Map<number, ExactNumber>()
+        for (let bi = 0; bi < partition.buckets.length; bi++) {
+          const bucket = partition.buckets[bi]
+          const bucketVal = result.named_assignments_exact[`a_${k}_${bi + 1}`] ?? EXACT_ZERO
+          const stateVal = bucket.length === 1 || exactIsZero(bucketVal)
+            ? bucketVal
+            : exactDiv(bucketVal, exactFromRational(rationalFromInt(bucket.length)))
+          for (const s of bucket) {
+            layerMap.set(s, stateVal)
           }
         }
-      }
-
-      for (let k = 1; k <= layerBound; k++) {
-        const layerMap = layerValues.get(k)!
-        for (let s = 0; s < tt.n_states(); s++) {
-          if (!layerMap.has(s)) {
-            layerMap.set(s, EXACT_ZERO)
-          }
-        }
+        layerValues.set(k, layerMap)
       }
 
       // Z3 leaves a variable out of the model when its value does not matter
